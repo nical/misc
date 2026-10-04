@@ -21,21 +21,33 @@ const LOCAL_COORD_MASK: i32 = 255;
 const LOCAL_COORD_BITS: i32 = 8;
 const COORD_SCALE: f32 = UNITS_PER_TILE_F32 / TILE_SIZE_F32;
 
-/// Rescale a tile-local coordinate from the tiler's fixed point units into the
-/// range stored in the edge texture.
+/// The number of steps per pixel in the encoded edge coordinates.
 ///
-/// The tiler works in units of 1/256th of a tile because a power of two lets the
-/// tile and the local coordinates be sliced out of the same fixed point number
-/// with a shift and a mask. The edge texture is rgba8 unorm, so the shader reads
-/// a byte back as `byte / 255`, which means the far side of the tile has to be
-/// stored as 255 rather than 256. The two scales differ by one part in 256, so
-/// leaving the conversion out shifts edges away from the tile's origin by up to
-/// 1/16th of a pixel.
+/// The edge texture stores tile-local coordinates in one byte each. 14 steps per
+/// pixel is the largest even number for which a full tile (16 * 14 = 224) fits in
+/// a byte, and being even means that both pixel boundaries and pixel centers are
+/// represented exactly.
+pub(crate) const EDGE_UNITS_PER_PIXEL: i32 = 14;
+/// The encoded value of the far side of the tile.
+const EDGE_UNITS_PER_TILE: i32 = EDGE_UNITS_PER_PIXEL * TILE_SIZE;
+const _: () = assert!(EDGE_UNITS_PER_TILE <= 255);
+const _: () = assert!(UNITS_PER_TILE / TILE_SIZE == 16);
+/// The encoded y coordinate of the bottom of the tile.
+const TILE_BOTTOM: u8 = EDGE_UNITS_PER_TILE as u8;
+
+/// Rescale a tile-local coordinate from the tiler's fixed point units into the
+/// units stored in the edge texture.
+///
+/// The tiler works in units of 1/256th of a tile (1/16th of a pixel) because a
+/// power of two lets the tile and the local coordinates be sliced out of the same
+/// fixed point number with a shift and a mask. The edge texture uses 1/14th of a
+/// pixel, see `EDGE_UNITS_PER_PIXEL`. Multiples of 8 tiler units (half pixels)
+/// map exactly to multiples of 7 encoded units.
 #[inline]
 fn encode_local_coord(units: i32) -> u8 {
     debug_assert!(units >= 0 && units <= UNITS_PER_TILE, "{units}");
-    // Rounds to nearest. 256 maps to 255 and 0 maps to 0.
-    ((units * 255 + 128) >> 8) as u8
+    // units * 14 / 16, rounded to nearest. 256 maps to 224 and 0 maps to 0.
+    ((units * 7 + 4) >> 3) as u8
 }
 
 /// `encode_local_coord` for coordinates that are still in floating point and may
@@ -584,12 +596,11 @@ impl Tiler {
 
                         if !aux_occluded {
                             // The auxiliary edge runs along the left side of the tile
-                            // between the crossing and the bottom of the tile. 255 is
-                            // the bottom of the tile, see encode_local_coord.
+                            // between the crossing and the bottom of the tile.
                             let (y0, y1) = if tx < src_tx {
-                                (local_y0, 255)
+                                (local_y0, TILE_BOTTOM)
                             } else {
-                                (255, local_y0)
+                                (TILE_BOTTOM, local_y0)
                             };
                             //println!("   - auxiliary edge tile {aux_tx} {ty}, y-range {y0} {y1}");
                             debug_assert!(aux_tx < self.scissor_tiles.max.x);
@@ -684,7 +695,7 @@ impl Tiler {
 
             // The auxiliary edge along the left side of the tile on the
             // right of the boundary, see the general case.
-            let (y0, y1) = if dst_tx < src_tx { (local_cy, 255) } else { (255, local_cy) };
+            let (y0, y1) = if dst_tx < src_tx { (local_cy, TILE_BOTTOM) } else { (TILE_BOTTOM, local_cy) };
             events.push(Event::edge(dst_tx.max(src_tx) as u16, ty as u16, [0, y0, 0, y1]));
 
             return true;
@@ -1390,23 +1401,32 @@ fn size_of() {
 fn local_coord_round_trip() {
     // How tile.wgsl reads a coordinate back out of the rgba8 unorm edge texture.
     fn decode(byte: u8) -> f32 {
-        byte as f32 / 255.0 * TILE_SIZE_F32
+        byte as f32 / 255.0 * (255.0 / EDGE_UNITS_PER_PIXEL as f32)
     }
 
-    // The two sides of the tile are exact.
-    assert_eq!(decode(encode_local_coord(0)), 0.0);
-    assert_eq!(decode(encode_local_coord(UNITS_PER_TILE)), TILE_SIZE_F32);
+    let tile_bottom = EDGE_UNITS_PER_TILE as u8;
+
+    // Pixel boundaries and pixel centers, including the two sides of the tile, are
+    // encoded exactly. The shader's float decoding can still be off by one ulp.
+    let units_per_pixel = UNITS_PER_TILE / TILE_SIZE;
+    for half_pixels in 0..=(TILE_SIZE * 2) {
+        let units = half_pixels * units_per_pixel / 2;
+        let byte = encode_local_coord(units);
+        assert_eq!(byte as i32, half_pixels * EDGE_UNITS_PER_PIXEL / 2, "{units} units");
+        let error = (decode(byte) - half_pixels as f32 * 0.5).abs();
+        assert!(error <= 1e-6, "{units} units: off by {error} px");
+    }
 
     // encode_local_coord_f32 casts without checking, so it has to bring every
     // input into range first, including the ones that are not a number.
     assert_eq!(encode_local_coord_f32(0.0), 0);
-    assert_eq!(encode_local_coord_f32(UNITS_PER_TILE_F32), 255);
+    assert_eq!(encode_local_coord_f32(UNITS_PER_TILE_F32), tile_bottom);
     assert_eq!(encode_local_coord_f32(-0.5), 0);
     assert_eq!(encode_local_coord_f32(-1000.0), 0);
-    assert_eq!(encode_local_coord_f32(1000.0), 255);
+    assert_eq!(encode_local_coord_f32(1000.0), tile_bottom);
     assert_eq!(encode_local_coord_f32(f32::NAN), 0);
     assert_eq!(encode_local_coord_f32(f32::NEG_INFINITY), 0);
-    assert_eq!(encode_local_coord_f32(f32::INFINITY), 255);
+    assert_eq!(encode_local_coord_f32(f32::INFINITY), tile_bottom);
     for units in 0..=UNITS_PER_TILE {
         assert_eq!(
             encode_local_coord_f32(units as f32),
@@ -1415,14 +1435,12 @@ fn local_coord_round_trip() {
         );
     }
 
-    // Everything in between lands on the nearest of the 256 positions a byte can
-    // represent, so it is off by at most half of the spacing between them. Before
-    // the rescaling, the error grew with the distance to the tile's origin and
-    // reached a full tiler unit, 1/16th of a pixel.
+    // Everything in between lands on the nearest encoded position, so it is off
+    // by at most half of the spacing between them.
     let tiler_unit = TILE_SIZE_F32 / UNITS_PER_TILE_F32;
     // Half the spacing, plus a little slack: a position exactly halfway between two
     // representable ones sits right on the bound.
-    let max_error = TILE_SIZE_F32 / 255.0 * 0.5 + 1e-5;
+    let max_error = 0.5 / EDGE_UNITS_PER_PIXEL as f32 + 1e-5;
     for units in 0..=UNITS_PER_TILE {
         let error = (decode(encode_local_coord(units)) - units as f32 * tiler_unit).abs();
         assert!(error <= max_error, "{units} units: off by {error} px");
@@ -1500,10 +1518,10 @@ fn tiler2_svg() {
         println!("edges: {edges_start}..{edges_end}");
         for edge in &output.edges[edges_start..edges_end] {
             let [x1, y1, x2, y2] = unsafe { std::mem::transmute::<u32, [u8;4]>(*edge) };
-            let x1 = x + s * x1 as f32 / 255.0;
-            let y1 = y + s * y1 as f32 / 255.0;
-            let x2 = x + s * x2 as f32 / 255.0;
-            let y2 = y + s * y2 as f32 / 255.0;
+            let x1 = x + s * x1 as f32 / EDGE_UNITS_PER_TILE as f32;
+            let y1 = y + s * y1 as f32 / EDGE_UNITS_PER_TILE as f32;
+            let x2 = x + s * x2 as f32 / EDGE_UNITS_PER_TILE as f32;
+            let y2 = y + s * y2 as f32 / EDGE_UNITS_PER_TILE as f32;
             println!("   - {x1} {y1}  {x2} {y2}");
             println!("xxxx    {}", LineSegment { x1, y1, x2, y2, color: Color { r: 250, g: 50, b: 70, }, width: s * 0.05 });
         }

@@ -3,6 +3,9 @@
 #import render_task
 
 override TILE_SIZE: f32;
+// The number of steps per pixel in the edge coordinates. See EDGE_UNITS_PER_PIXEL
+// in tiler.rs.
+override EDGE_UNITS_PER_PIXEL: f32;
 const TILE_COORD_MASK: u32 = 0x3FFu;
 
 struct TileInstance {
@@ -209,9 +212,9 @@ fn geometry_fragment(uv: vec2f, edges: vec2u, backdrop: i32, fill_rule: u32, opa
             i32(edge_idx / EDGE_TEXTURE_WIDTH),
         );
         // The edge texture holds the two endpoints as tile-local coordinates, one
-        // unorm byte each, with 0 at the tile's origin and 1 at its far side. See
+        // unorm byte each, in steps of 1/EDGE_UNITS_PER_PIXEL pixels. See
         // encode_local_coord in tiler.rs.
-        var edge = textureLoad(edge_texture, edge_uv, 0) * TILE_SIZE;
+        var edge = textureLoad(edge_texture, edge_uv, 0) * (255.0 / EDGE_UNITS_PER_PIXEL);
 
         edge_idx = edge_idx + 1u;
 

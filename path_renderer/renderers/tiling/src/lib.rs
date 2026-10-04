@@ -19,7 +19,7 @@ use core::shading::{Shaders, PipelineDefaults, GeometryDescriptor, GeometryId, B
 pub use renderer::*;
 
 pub use lyon::lyon_tessellation::FillRule;
-use tiler::{EncodedPathInfo, TILE_SIZE};
+use tiler::{EncodedPathInfo, EDGE_UNITS_PER_PIXEL, TILE_SIZE};
 
 pub type Transform = lyon::geom::euclid::Transform2D<f32, LocalSpace, SurfaceSpace>;
 
@@ -285,6 +285,7 @@ impl Tiling {
 
         let mut constants = Vec::new();
         constants.push(("TILE_SIZE", TILE_SIZE as f64));
+        constants.push(("EDGE_UNITS_PER_PIXEL", EDGE_UNITS_PER_PIXEL as f64));
 
         let geometry = shaders.register_geometry(GeometryDescriptor {
             name: "geometry::tile".into(),
