@@ -11,7 +11,8 @@ use core::shape::FilledPath;
 use core::transform::{Transform, TransformId, Transforms};
 use core::units::{LocalRect, SurfaceIntSize};
 
-use lyon_path::{FillRule, traits::PathIterator};
+use core::lyon;
+use lyon::path::{FillRule, traits::PathIterator};
 use wpf_gpu_raster::{PathBuilder, FillMode};
 use std::ops::Range;
 
@@ -247,7 +248,7 @@ impl WpfMeshRenderer {
                 let transform = transform.to_untyped();
 
                 for evt in shape.path.iter().transformed(&transform) {
-                    use lyon_path::PathEvent;
+                    use lyon::path::PathEvent;
                     match evt {
                         PathEvent::Begin { at } => {
                             self.builder.move_to(at.x, at.y);

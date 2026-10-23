@@ -606,7 +606,6 @@ dependencies = [
  "debug_overlay",
  "env_logger",
  "futures",
- "lyon",
  "msaa_stroke",
  "pattern_checkerboard",
  "pattern_color",
@@ -650,7 +649,6 @@ name = "document"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "shared_vector",
 ]
 
@@ -1306,9 +1304,8 @@ dependencies = [
 
 [[package]]
 name = "lyon"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e7f9cda98b5430809e63ca5197b06c7d191bf7e26dfc467d5a3f0290e2a74f"
+version = "1.0.19"
+source = "git+https://github.com/nical/lyon?rev=3c1f0053e2cd71e07256e973fe0e095f51d31582#3c1f0053e2cd71e07256e973fe0e095f51d31582"
 dependencies = [
  "lyon_algorithms",
  "lyon_tessellation",
@@ -1316,9 +1313,8 @@ dependencies = [
 
 [[package]]
 name = "lyon_algorithms"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f13c9be19d257c7d37e70608ed858e8eab4b2afcea2e3c9a622e892acbf43c08"
+version = "1.0.22"
+source = "git+https://github.com/nical/lyon?rev=3c1f0053e2cd71e07256e973fe0e095f51d31582#3c1f0053e2cd71e07256e973fe0e095f51d31582"
 dependencies = [
  "lyon_path",
  "num-traits",
@@ -1327,8 +1323,7 @@ dependencies = [
 [[package]]
 name = "lyon_geom"
 version = "1.0.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d82dd26aa4dc0b5b70b9115de59824842bcb43cf4a28e1b1e6d0ad148c93f93e"
+source = "git+https://github.com/nical/lyon?rev=3c1f0053e2cd71e07256e973fe0e095f51d31582#3c1f0053e2cd71e07256e973fe0e095f51d31582"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -1337,9 +1332,8 @@ dependencies = [
 
 [[package]]
 name = "lyon_path"
-version = "1.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0047f508cd7a85ad6bad9518f68cce7b1bf6b943fb71f6da0ee3bc1e8cb75f25"
+version = "1.0.19"
+source = "git+https://github.com/nical/lyon?rev=3c1f0053e2cd71e07256e973fe0e095f51d31582#3c1f0053e2cd71e07256e973fe0e095f51d31582"
 dependencies = [
  "lyon_geom",
  "num-traits",
@@ -1347,9 +1341,8 @@ dependencies = [
 
 [[package]]
 name = "lyon_tessellation"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "579d42360a4b09846eff2feef28f538696c7d6c7439bfa65874ff3cbe0951b2c"
+version = "1.0.23"
+source = "git+https://github.com/nical/lyon?rev=3c1f0053e2cd71e07256e973fe0e095f51d31582#3c1f0053e2cd71e07256e973fe0e095f51d31582"
 dependencies = [
  "float_next_after",
  "lyon_path",
@@ -1428,7 +1421,6 @@ name = "msaa_stroke"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
 ]
 
@@ -2064,7 +2056,6 @@ name = "rectangles"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
 ]
 
@@ -2347,7 +2338,6 @@ name = "slug"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
 ]
 
@@ -2411,7 +2401,6 @@ name = "stencil"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
  "tess",
 ]
@@ -2479,7 +2468,6 @@ name = "template"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
 ]
 
@@ -2497,7 +2485,6 @@ name = "tess"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
 ]
 
@@ -2566,7 +2553,6 @@ name = "tiling"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "profiling",
  "svg_fmt",
 ]
@@ -2576,7 +2562,6 @@ name = "tiling_bench"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon",
  "tiling",
  "usvg",
 ]
@@ -3829,7 +3814,6 @@ name = "wpf"
 version = "0.1.0"
 dependencies = [
  "core",
- "lyon_path",
  "profiling",
  "wpf-gpu-raster",
 ]

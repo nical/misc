@@ -1,6 +1,7 @@
 #![allow(mismatched_lifetime_syntaxes)]
 
 pub extern crate wgpu;
+pub extern crate lyon;
 pub use lyon::geom::euclid;
 
 pub mod render_pass;

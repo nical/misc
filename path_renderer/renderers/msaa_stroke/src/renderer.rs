@@ -9,7 +9,7 @@ use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex}
 use core::shading::{Shaders, GeometryId, BindGroupLayoutId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::{DrawHelper, usize_range};
 
-use lyon::{
+use core::lyon::{
     geom::{QuadraticBezierSegment, CubicBezierSegment, LineSegment},
     path::{PathSlice, PathEvent},
 };

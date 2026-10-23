@@ -1,7 +1,7 @@
 #![allow(exported_private_dependencies)]
 
 use core::Point;
-use lyon::path::commands::PathCommands;
+use core::lyon::path::commands::PathCommands;
 use std::{ops::Deref, sync::Arc};
 
 use shared_vector::SharedVector;

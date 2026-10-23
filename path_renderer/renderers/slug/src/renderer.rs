@@ -1,7 +1,7 @@
 //! Slug renderer implementation: path decomposition, batching, and Renderer trait.
 
-use lyon::geom::{CubicBezierSegment, QuadraticBezierSegment};
-use lyon::path::PathEvent;
+use core::lyon::geom::{CubicBezierSegment, QuadraticBezierSegment};
+use core::lyon::path::PathEvent;
 
 use core::bytemuck;
 use core::gpu::{StreamId, UploadStats};

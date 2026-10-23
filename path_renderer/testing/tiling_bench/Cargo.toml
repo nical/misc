@@ -11,5 +11,4 @@ path = "src/main.rs"
 [dependencies]
 core = { path = "../../core" }
 tiling = { path = "../../renderers/tiling" }
-lyon = "1.0.0"
 usvg = "0.36"

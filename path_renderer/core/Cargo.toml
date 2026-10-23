@@ -6,8 +6,8 @@ resolver = "2"
 workspace = ".."
 
 [dependencies]
-lyon = { version = "1.0.0" }
-lyon_geom = "1.0.20"
+lyon = { git = "https://github.com/nical/lyon", rev = "3c1f0053e2cd71e07256e973fe0e095f51d31582" }
+lyon_geom = { git = "https://github.com/nical/lyon", rev = "3c1f0053e2cd71e07256e973fe0e095f51d31582" }
 wgpu = { version = "28.0.0" }
 etagere = { version = "0.2.13" }
 guillotiere = { version = "0.6.2" }

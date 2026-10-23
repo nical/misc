@@ -5,6 +5,7 @@ use core::render_task::RenderTaskAdress;
 use core::units::{LocalSpace, SurfaceSpace, SurfaceRect, SurfaceIntRect, Point, vector};
 use core::{pattern::BuiltPattern, units::point};
 
+use core::lyon;
 use lyon::geom::{LineSegment, QuadraticBezierSegment, CubicBezierSegment, Box2D};
 use lyon::{path::PathEvent, geom::euclid::Transform2D};
 

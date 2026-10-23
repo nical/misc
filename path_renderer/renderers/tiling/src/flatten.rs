@@ -3,7 +3,7 @@
 
 use core::units::Vector;
 use core::{point, Point};
-use lyon::geom::{arrayvec::ArrayVec, CubicBezierSegment, LineSegment, QuadraticBezierSegment};
+use core::lyon::geom::{arrayvec::ArrayVec, CubicBezierSegment, LineSegment, QuadraticBezierSegment};
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86 as arch;
