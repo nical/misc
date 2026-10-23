@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use core::path::Path;
 use core::{Color, ColorF, Vector};
-use lyon::path::geom::euclid::default::{Box2D, Transform2D};
-use lyon::path::math::{point, Point};
+use core::lyon::path::geom::euclid::default::{Box2D, Transform2D};
+use core::lyon::path::math::{point, Point};
 use pattern_gradients::GradientStop;
 use usvg::TreeParsing;
 

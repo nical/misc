@@ -1,7 +1,7 @@
 #![allow(exported_private_dependencies)]
 
 pub extern crate core;
-pub extern crate lyon;
+pub use core::lyon;
 
 mod renderer;
 pub mod tiler;
@@ -18,10 +18,10 @@ use core::shading::{Shaders, PipelineDefaults, GeometryDescriptor, GeometryId, B
 
 pub use renderer::*;
 
-pub use lyon::lyon_tessellation::FillRule;
+pub use core::lyon::lyon_tessellation::FillRule;
 use tiler::{EncodedPathInfo, TILE_SIZE};
 
-pub type Transform = lyon::geom::euclid::Transform2D<f32, LocalSpace, SurfaceSpace>;
+pub type Transform = core::lyon::geom::euclid::Transform2D<f32, LocalSpace, SurfaceSpace>;
 
 #[derive(Copy, Clone, Debug)]
 pub enum AaMode {

@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
-
+use core::lyon;
 use lyon::{
     geom::{CubicBezierSegment, QuadraticBezierSegment}, path::{PathEvent, PathSlice}, tessellation::{FillGeometryBuilder, FillOptions, FillTessellator, VertexId}
 };

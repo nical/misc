@@ -9,6 +9,7 @@ use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex}
 use core::shading::{GeometryId, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::DrawHelper;
 
+use core::lyon;
 use lyon::{
     geom::euclid::vec2,
     lyon_tessellation::{StrokeOptions, StrokeTessellator},

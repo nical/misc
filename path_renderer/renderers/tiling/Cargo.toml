@@ -7,6 +7,5 @@ workspace = "../.."
 
 [dependencies]
 core = { path = "../../core" }
-lyon = "1.0.0"
 profiling = "1.0.4"
 svg_fmt = "0.4.1"

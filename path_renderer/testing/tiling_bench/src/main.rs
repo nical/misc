@@ -21,6 +21,7 @@ use core::pattern::BuiltPattern;
 use core::shading::ShaderPatternId;
 use core::units::SurfaceIntRect;
 use core::wgpu;
+use core::lyon;
 use lyon::geom::euclid;
 use lyon::path::Path;
 use tiling::occlusion::OcclusionBuffer;
