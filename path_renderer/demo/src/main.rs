@@ -19,7 +19,6 @@ use core::{BindingResolver, Color};
 use core::{BindingsId, BindingsNamespace};
 use pattern_corner::RoundedCornerRenderer;
 use render_graph::{FrameGraph, ColorAttachment, Resource, RenderNode, RenderNodeDescriptor};
-use stroke::*;
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::u32;
@@ -28,6 +27,7 @@ use debug_overlay::wgpu::{Renderer as OverlayRenderer, RendererOptions as Overla
 use core::lyon::geom::{Angle, Box2D};
 use core::lyon::path::PathEvent;
 use core::lyon::path::traits::PathBuilder;
+use core::lyon::algorithms::{offset, stroke};
 //use core::lyon::path::traits::PathBuilder;
 use rectangles::{RectangleRenderer, Rectangles};
 //use stats::{StatsRenderer, StatsRendererOptions, Overlay};
@@ -1098,6 +1098,7 @@ fn paint_scene(
     // Doing a minimal amount of work to de-duplicate patterns avoids
     // uploading 50k patterns in paris-30k.svg.
     let mut color_cache: Cache<Color, BuiltPattern, 4> = Cache::new();
+    let mut stroker = stroke::Stroker::new();
 
     let transform = frame.transforms.get(view_transform);
     for (path, fill, stroke) in paths {
@@ -1191,24 +1192,16 @@ fn paint_scene(
                 crate::STROKE_TO_FILL => {
                     let w = width * 0.5;
                     let mut stroked_path = Path::builder();
-                    {
-                        let mut stroker = StrokeToFillBuilder::new(
-                            &mut stroked_path,
-                            &StrokeOptions {
-                                tolerance: 0.25 / scale,
-                                offsets: (-w, w),
-                                miter_limit: stroke.miter_limit,
-                                line_join: stroke.line_join,
-                                start_cap: stroke.line_cap,
-                                end_cap: stroke.line_cap,
-                                add_empty_caps: true,
-                                ..Default::default()
-                            },
-                        );
-                        for evt in path.iter() {
-                            stroker.path_event(evt, &[]);
-                        }
-                    }
+                    stroker.stroke_to_fill(
+                        path.iter(),
+                        &stroke::StrokeToFillOptions::new(width)
+                            .with_tolerance(0.25 / scale)
+                            .with_miter_limit(stroke.miter_limit)
+                            .with_line_join(stroke.line_join)
+                            .with_line_cap(stroke.line_cap),
+                        &mut stroked_path,
+                    );
+
                     let stroked_path = stroked_path.build();
                     let path = FilledPath::new(Arc::new(stroked_path));
                     renderers.fill(fill_renderer).fill_path(&mut surface.ctx(), transform, path, pattern);
@@ -1454,36 +1447,24 @@ fn paint_scene(
         let mut builder2 = core::path::Path::builder();
         {
             let o = frame.transforms.get(view_transform).matrix().m31 * 0.1;
-            let mut stroker = StrokeToFillBuilder::new(
+            stroker.stroke_to_fill(
+                path_to_offset.iter(),
+                &stroke::StrokeToFillOptions::new(1.0)
+                    .with_offsets(10.0, -10.0 - o)
+                    .with_line_join(stroke::LineJoin::Round)
+                    .with_line_cap(stroke::LineCap::TriangleInverted),
                 &mut builder2,
-                &StrokeOptions {
-                    tolerance: 0.25,
-                    offsets: (10.0, -10.0 - o),
-                    miter_limit: 0.5,
-                    line_join: LineJoin::Round,
-                    start_cap: LineCap::TriangleInverted,
-                    end_cap: LineCap::TriangleInverted,
-                    add_empty_caps: true,
-                    ..Default::default()
-                },
             );
-
-            for evt in path_to_offset.iter() {
-                stroker.path_event(evt, &[]);
-            }
         }
 
         if false {
             let o = frame.transforms.get(view_transform).matrix().m31 * 0.1;
-            let mut offsetter = OffsetBuilder::new(
+            let mut offsetter = offset::OffsetBuilder::new(
                 &mut builder2,
-                &OffsetOptions {
-                    offset: o,
-                    join: LineJoin::Round,
-                    miter_limit: 0.5,
-                    tolerance: 0.25,
-                    simplify_inner_joins: true,
-                },
+                &offset::OffsetOptions::new(o)
+                    .with_line_join(offset::LineJoin::Round)
+                    .with_miter_limit(0.5)
+                    .with_tolerance(0.25),
             );
 
             offsetter.begin(point(500.0, 500.0));

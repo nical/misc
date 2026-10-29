@@ -1,10 +1,10 @@
-use stroke::{LineCap, LineJoin};
 use std::sync::Arc;
 
 use core::path::Path;
 use core::{Color, ColorF, Vector};
 use core::lyon::path::geom::euclid::default::{Box2D, Transform2D};
 use core::lyon::path::math::{point, Point};
+use core::lyon::algorithms::stroke::{LineCap, LineJoin};
 use pattern_gradients::GradientStop;
 use usvg::TreeParsing;
 
