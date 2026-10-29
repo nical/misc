@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "core",
-    "stroke",
     "render_graph",
     "resource_cache",
     "renderers/tess",
@@ -21,7 +20,6 @@ members = [
     "testing/utils",
     "testing/core_test",
     "testing/tiling_bench",
-    "testing/stroke_bench",
     "document",
     "demo",
     "renderers/slug",
