@@ -5,7 +5,7 @@ use core::render_task::{RenderTask, RenderTaskAdress};
 use core::resources::{ResourceKey, TextureKind};
 use core::gpu::GpuBufferWriter;
 
-use guillotiere::SimpleAtlasAllocator;
+use guillotiere::{AllocatorOptions, SimpleAtlasAllocator};
 
 type ResourceIndex = u16;
 
@@ -13,13 +13,20 @@ pub struct RenderStack {
     levels: Vec<StackLevel>,
     current: usize,
     resources: Vec<ResourceKey>,
+    /// Per-kind configuration for the atlases of pooled levels.
+    allocations: Vec<AllocationParameters>,
     /// Render passes that were flushed before calling finish.
     built_render_passes: Vec<BuiltRenderPass>,
     bindings_namespace: BindingsNamespace,
 }
 
 impl RenderStack {
-    pub fn new(namespace: BindingsNamespace) -> Self {
+    /// Create a render stack.
+    ///
+    /// `allocations` configures the size and atlas options of pooled levels
+    /// per texture kind. Kinds that are not listed use a 2048x2048 atlas with
+    /// default allocator options.
+    pub fn new(namespace: BindingsNamespace, allocations: &[AllocationParameters]) -> Self {
         let mut levels = Vec::with_capacity(8);
         // Push a dummy root level so that the current level
         // always points to a valid index.
@@ -40,6 +47,7 @@ impl RenderStack {
         RenderStack {
             levels,
             resources: Vec::new(),
+            allocations: allocations.to_vec(),
             current: 0,
             built_render_passes: Vec::with_capacity(16),
             bindings_namespace: namespace,
@@ -124,11 +132,13 @@ impl RenderStack {
             lvl += 1;
         }
 
-        // TODO: Tune the resource size and round it up to a more
-        // allocation-friendly value.
-        let resource_size = SurfaceIntSize::new(
-            bounds_size.width.max(2048),
-            bounds_size.height.max(2048),
+        let allocation = self.allocation_parameters(kind);
+        // The allocator rounds allocations up to the alignment, so the atlas
+        // has to fit the rounded size to guarantee that a fresh one succeeds.
+        let requested_size = aligned_size(bounds_size, allocation.alignment);
+        let desired_size = SurfaceIntSize::new(
+            allocation.size.width.max(requested_size.width),
+            allocation.size.height.max(requested_size.height),
         );
 
         // A push lands on the nearest compatible level above the current
@@ -143,31 +153,33 @@ impl RenderStack {
             .rposition(|level| level.kind == Some(kind) && level.config == config)
             .unwrap_or(0);
 
-        // Pick from an available resource, or create one.
-        let mut resource_index = None;
-        for (idx, resource) in self.resources.iter().enumerate() {
+        // Pick from an available resource, or create one. The atlas and the
+        // level use the actual size of the resource, which can be larger than
+        // the configured size if a previous push needed more space.
+        let mut resource = None;
+        for (idx, key) in self.resources.iter().enumerate() {
             let binding = Some(BindingsId::new(
                 self.bindings_namespace,
                 idx as ResourceIndex,
             ));
-            if let Some((resource_kind, size)) = resource.as_texture() {
+            if let Some((resource_kind, size)) = key.as_texture() {
                 let forbidden = self.levels[readers_start..].iter()
                     .any(|level| level.binding == binding);
                 if !forbidden
                     && resource_kind == kind
-                    && size.contains(bounds_size) {
+                    && size.contains(requested_size) {
 
-                    resource_index = Some(idx);
+                    resource = Some((idx, size));
                     break;
                 }
             }
         }
 
-        let resource_index = resource_index.unwrap_or_else(|| {
+        let (resource_index, resource_size) = resource.unwrap_or_else(|| {
             let idx = self.resources.len();
-            self.resources.push(ResourceKey::texture(kind, resource_size));
+            self.resources.push(ResourceKey::texture(kind, desired_size));
 
-            idx
+            (idx, desired_size)
         });
 
         let binding = BindingsId::new(
@@ -175,8 +187,10 @@ impl RenderStack {
             resource_index as ResourceIndex,
         );
 
-        // TODO: Don't use default atlas configuration.
-        let allocator = SimpleAtlasAllocator::new(resource_size.cast_unit());
+        let allocator = SimpleAtlasAllocator::with_options(
+            resource_size.cast_unit(),
+            &allocation.allocator_options(),
+        );
 
         let level = self.new_level(resource_size, config, binding, Some((kind, allocator)));
         self.levels.push(level);
@@ -277,6 +291,16 @@ impl RenderStack {
         BindingsId::new(self.bindings_namespace, idx as ResourceIndex)
     }
 
+    /// The allocation configuration for a texture kind, falling back to
+    /// default atlas settings if the kind is not configured.
+    fn allocation_parameters(&self, kind: TextureKind) -> AllocationParameters {
+        let kind = kind.with_binding();
+        self.allocations.iter()
+            .find(|params| params.kind.with_binding() == kind)
+            .copied()
+            .unwrap_or_else(|| AllocationParameters::new(kind, SurfaceIntSize::new(2048, 2048)))
+    }
+
     fn push_impl(&mut self, lvl: usize, task: RenderTask) {
         debug_assert!(lvl > self.current);
         let level = &mut self.levels[lvl];
@@ -371,6 +395,49 @@ pub struct StackLevelParams {
     pub stencil: bool,
 }
 
+/// Per-kind configuration for the texture atlases managed by the stack.
+#[derive(Copy, Clone, Debug)]
+pub struct AllocationParameters {
+    /// The texture kind this configuration applies to.
+    ///
+    /// Pooled textures always have to be sampled by lower levels, so the
+    /// binding capability is ignored when matching.
+    pub kind: TextureKind,
+    /// The size of the atlas.
+    ///
+    /// Tasks that don't fit are still allocated by enlarging the atlas, so
+    /// this is a lower bound for the atlas size.
+    pub size: SurfaceIntSize,
+    /// Round the allocation sizes up to a multiple of this value.
+    pub alignment: SurfaceIntSize,
+    /// Sizes below this threshold are considered small by the allocator.
+    pub small_size_threshold: i32,
+    /// Sizes above this threshold are considered large by the allocator.
+    pub large_size_threshold: i32,
+}
+
+impl AllocationParameters {
+    /// Create a configuration with the default atlas options.
+    pub fn new(kind: TextureKind, size: SurfaceIntSize) -> Self {
+        let options = AllocatorOptions::default();
+        AllocationParameters {
+            kind,
+            size,
+            alignment: options.alignment.cast_unit(),
+            small_size_threshold: options.small_size_threshold,
+            large_size_threshold: options.large_size_threshold,
+        }
+    }
+
+    fn allocator_options(&self) -> AllocatorOptions {
+        AllocatorOptions {
+            alignment: self.alignment.cast_unit(),
+            small_size_threshold: self.small_size_threshold,
+            large_size_threshold: self.large_size_threshold,
+        }
+    }
+}
+
 /// What happens to the existing content of a render target at the start of a
 /// pass.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -438,6 +505,22 @@ fn surface_kind(kind: TextureKind) -> SurfaceKind {
     }
 }
 
+/// Round a size up to a multiple of `alignment`.
+fn aligned_size(size: SurfaceIntSize, alignment: SurfaceIntSize) -> SurfaceIntSize {
+    SurfaceIntSize::new(
+        aligned_dimension(size.width, alignment.width),
+        aligned_dimension(size.height, alignment.height),
+    )
+}
+
+fn aligned_dimension(value: i32, alignment: i32) -> i32 {
+    if alignment <= 1 {
+        return value;
+    }
+
+    (value + alignment - 1) / alignment * alignment
+}
+
 #[derive(Debug)]
 pub enum RenderStackError {
     UnbalancedStack
@@ -494,6 +577,14 @@ mod tests {
         }
     }
 
+    fn pooled_texture_size(stack: &RenderStack, kind: TextureKind) -> SurfaceIntSize {
+        stack.resources.iter()
+            .filter_map(|resource| resource.as_texture())
+            .find(|(resource_kind, _)| *resource_kind == kind.with_binding())
+            .map(|(_, size)| size)
+            .unwrap()
+    }
+
     const COLOR: TextureKind = TextureKind::color_attachment();
     const ALPHA: TextureKind = TextureKind::alpha_attachment();
 
@@ -530,7 +621,7 @@ mod tests {
     fn basic_stack() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         assert_eq!(stack.current_render_task(), None);
 
@@ -574,7 +665,7 @@ mod tests {
     fn pop_after_skipping_levels() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         // Level 1.
         let root_task = push_root(&mut stack, &mut f32_buffer);
@@ -605,7 +696,7 @@ mod tests {
     fn shared_textures() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         // Level 1 renders into the root binding.
         push_root(&mut stack, &mut f32_buffer);
@@ -642,7 +733,7 @@ mod tests {
     fn flush_full_atlas() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -674,7 +765,7 @@ mod tests {
     fn flush_keeps_current_level() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -703,10 +794,99 @@ mod tests {
     }
 
     #[test]
+    fn configured_allocations() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+
+        let config = [AllocationParameters {
+            alignment: SurfaceIntSize::new(16, 16),
+            small_size_threshold: 32,
+            large_size_threshold: 128,
+            ..AllocationParameters::new(COLOR, SurfaceIntSize::new(256, 256))
+        }];
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &config);
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        let t1 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(t1.target_rect.min, SurfaceIntPoint::new(0, 0));
+        stack.pop().ok().unwrap();
+
+        // The 16x16 alignment is applied to the allocated rectangles.
+        let t2 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(t2.target_rect.min.x % 16, 0);
+        assert_eq!(t2.target_rect.min.y % 16, 0);
+        assert_ne!(t2.target_rect.min, SurfaceIntPoint::new(0, 0));
+
+        // The configured atlas size is used instead of the default one.
+        assert_eq!(pooled_texture_size(&stack, COLOR), SurfaceIntSize::new(256, 256));
+
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
+    fn alignment_enlarges_atlas() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+
+        let config = [AllocationParameters {
+            alignment: SurfaceIntSize::new(16, 16),
+            ..AllocationParameters::new(COLOR, SurfaceIntSize::new(250, 250))
+        }];
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &config);
+
+        // 250 rounds up to 256, so the atlas has to grow to fit.
+        stack.push(&mut f32_buffer, &params(COLOR, 250, 250));
+        assert_eq!(pooled_texture_size(&stack, COLOR), SurfaceIntSize::new(256, 256));
+
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
+    fn reused_resource_keeps_its_size() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+
+        let config = [AllocationParameters::new(COLOR, SurfaceIntSize::new(256, 256))];
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &config);
+
+        // The task is larger than the configured atlas size, so the atlas grows.
+        stack.push(&mut f32_buffer, &params(COLOR, 300, 300));
+        stack.pop().ok().unwrap();
+
+        // The next task doesn't fit in the full atlas, so the atlas is flushed
+        // and the larger resource is reused. The level must use the size of the
+        // resource, not the configured size.
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(pooled_texture_size(&stack, COLOR), SurfaceIntSize::new(300, 300));
+        assert_eq!(stack.levels[stack.current].size, SurfaceIntSize::new(300, 300));
+
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
+    fn default_allocations() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+
+        assert_eq!(pooled_texture_size(&stack, COLOR), SurfaceIntSize::new(2048, 2048));
+
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
     fn push_into_external_atlas() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         let cache_binding = BindingsId::new(BindingsNamespace::testing(1), 1);
         let cache_target = ExternalTarget {
@@ -775,7 +955,7 @@ mod tests {
     fn pooled_load_ops() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -807,7 +987,7 @@ mod tests {
     fn transient_attachments() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -841,7 +1021,7 @@ mod tests {
     fn shared_textures_across_configs() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 

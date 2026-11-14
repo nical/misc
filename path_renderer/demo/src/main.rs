@@ -742,7 +742,7 @@ impl App {
         };
 
         let mut frame = self.instance.begin_frame();
-        let mut stack = RenderStack::new(self.render_namespace);
+        let mut stack = RenderStack::new(self.render_namespace, &[]);
 
         self.renderers.begin_frame();
 
