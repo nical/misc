@@ -1,54 +1,59 @@
 #![allow(unused)]
 
-use core::gpu::{GpuBufferAddress, gpu_buffer};
+use core::gpu::{gpu_buffer, GpuBufferAddress};
 use core::instance::{Frame, Instance, RenderStats};
+use core::lyon::algorithms::{offset, stroke};
+use core::lyon::geom::{Angle, Box2D};
+use core::lyon::path::traits::PathBuilder;
+use core::lyon::path::PathEvent;
 use core::nine_patch::{LocalNinePatch, SurfaceNinePatch};
+use core::path::Path;
 use core::pattern::BuiltPattern;
 use core::render_pass::RenderPassContext;
-use core::transform::{Transform, TransformId};
-use core::{Renderer, Sides, Vector};
-use core::shading::BlendMode;
-use core::path::Path;
+use core::render_task::RenderTask;
 use core::resources::{Allocation, GpuResource};
+use core::shading::BlendMode;
 use core::shape::*;
+use core::transform::{Transform, TransformId};
 use core::units::{
-    LocalRect, LocalToSurfaceTransform, LocalTransform, SurfaceIntPoint, SurfaceIntRect, SurfaceIntSize, SurfaceRect, SurfaceSpace, point, vector
+    point, vector, LocalRect, LocalToSurfaceTransform, LocalTransform, SurfaceIntPoint,
+    SurfaceIntRect, SurfaceIntSize, SurfaceIntVector, SurfaceRect, SurfaceSpace,
 };
 use core::wgpu::util::DeviceExt;
 use core::{BindingResolver, Color};
-use core::{BindingsId, BindingsNamespace};
+use core::{BindingsId, BindingsNamespace, RenderPassConfig, SurfaceKind};
+use core::{Renderer, Sides, Vector};
+use debug_overlay::wgpu::{Renderer as OverlayRenderer, RendererOptions as OverlayOptions};
+use debug_overlay::{Column, Counters, Graphs, Orientation, Overlay, Table};
 use pattern_corner::RoundedCornerRenderer;
-use render_graph::{FrameGraph, ColorAttachment, Resource, RenderNode, RenderNodeDescriptor};
+use render_stack::{ExternalTarget, LoadOp, RenderStack, StackLevelParams};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::u32;
-use debug_overlay::{Column, Counters, Graphs, Orientation, Overlay, Table};
-use debug_overlay::wgpu::{Renderer as OverlayRenderer, RendererOptions as OverlayOptions};
-use core::lyon::geom::{Angle, Box2D};
-use core::lyon::path::PathEvent;
-use core::lyon::path::traits::PathBuilder;
-use core::lyon::algorithms::{offset, stroke};
 //use core::lyon::path::traits::PathBuilder;
 use rectangles::{RectangleRenderer, Rectangles};
 //use stats::{StatsRenderer, StatsRendererOptions, Overlay};
 //use stats::views::{Column, Counter, Layout, Style};
-use tiling::{AaMode, Occlusion, TileRenderer, Tiling, TilingOptions};
-use winit::dpi::PhysicalSize;
-use wpf::{Wpf, WpfMeshRenderer};
-use std::sync::Arc;
-use std::time::{Instant, Duration};
-use stencil::{StencilAndCoverRenderer, StencilAndCover};
-use tess::{MeshRenderer, Tessellation};
+use bands::{Bands, BandsOptions, BandsRenderer};
 use msaa_stroke::{MsaaStroke, MsaaStrokeRenderer};
 use slug::{Slug, SlugRenderer};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use stencil::{StencilAndCover, StencilAndCoverRenderer};
+use tess::{MeshRenderer, Tessellation};
+use tiling::{AaMode, Occlusion, TileRenderer, Tiling, TilingOptions};
 use vger::{Vger, VgerRenderer};
-use bands::{Bands, BandsOptions, BandsRenderer};
+use winit::dpi::PhysicalSize;
+use wpf::{Wpf, WpfMeshRenderer};
 //use tiling::*;
 
 use pattern_checkerboard::{Checkerboard, CheckerboardRenderer};
 use pattern_color::SolidColorRenderer;
+use pattern_gradients::{
+    ConicGradientDescriptor, ExtendMode, GradientRenderer, GradientStop, LinearGradientDescriptor,
+    RadialGradientDescriptor,
+};
 use pattern_texture::TextureRenderer;
-use pattern_gradients::{ConicGradientDescriptor, ExtendMode, GradientRenderer, GradientStop, LinearGradientDescriptor, RadialGradientDescriptor};
 
 use core::transfer::Transfer;
 
@@ -71,7 +76,15 @@ const WPF: usize = 3;
 const SLUG: usize = 4;
 const VGER: usize = 5;
 const BANDS: usize = 6;
-const FILL_RENDERER_STRINGS: &[&str] = &["tiling", "stencil-and-cover", "tessellation", "wpf", "slug", "vger", "bands"];
+const FILL_RENDERER_STRINGS: &[&str] = &[
+    "tiling",
+    "stencil-and-cover",
+    "tessellation",
+    "wpf",
+    "slug",
+    "vger",
+    "bands",
+];
 
 const STROKE_TO_FILL: usize = 0;
 const INSTANCED: usize = 1;
@@ -133,7 +146,7 @@ struct App {
     surface_desc: wgpu::SurfaceConfiguration,
 
     instance: Instance,
-    graph_namespace: BindingsNamespace,
+    render_namespace: BindingsNamespace,
 
     renderers: Renderers,
     patterns: Patterns,
@@ -238,13 +251,13 @@ impl App {
                     }
                 }
 
-                fill_renderer = index.unwrap_or_else(||{
-                    arg.parse::<usize>().unwrap() % FILL_RENDERER_STRINGS.len()
-                })
+                fill_renderer = index
+                    .unwrap_or_else(|| arg.parse::<usize>().unwrap() % FILL_RENDERER_STRINGS.len())
             }
             if read_occlusion {
                 cpu_occlusion = Some(arg.contains("cpu") || arg.contains("all"));
-                z_buffer = Some(arg.contains("gpu") || arg.contains("all") || arg.contains("z-buffer"));
+                z_buffer =
+                    Some(arg.contains("gpu") || arg.contains("all") || arg.contains("z-buffer"));
             }
             if read_shader_name {
                 print_shader = Some(arg.to_string());
@@ -255,8 +268,12 @@ impl App {
             if read_size {
                 let parts: Vec<&str> = arg.split('x').collect();
                 if parts.len() == 2 {
-                    let w = parts[0].parse::<u32>().expect("Invalid width in --size WxH");
-                    let h = parts[1].parse::<u32>().expect("Invalid height in --size WxH");
+                    let w = parts[0]
+                        .parse::<u32>()
+                        .expect("Invalid width in --size WxH");
+                    let h = parts[1]
+                        .parse::<u32>()
+                        .expect("Invalid height in --size WxH");
                     png_size = Some((w, h));
                 } else {
                     panic!("--size expects WxH format, e.g. --size 800x600");
@@ -336,16 +353,14 @@ impl App {
             required_features.features_webgpu |= wgpu::FeaturesWebGPU::TIMESTAMP_QUERY;
         }
         // create a device and a queue
-        let (device, queue) = block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                required_features,
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                trace,
-            },
-        ))
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace,
+        }))
         .unwrap();
 
         let (_, paths) = if args.len() > 1 && !args[1].starts_with('-') {
@@ -359,18 +374,10 @@ impl App {
             builder.end(true);
 
             (
-                Box2D {
-                    min: point(0.0, 0.0),
-                    max: point(500.0, 500.0),
-                },
+                Box2D { min: point(0.0, 0.0), max: point(500.0, 500.0), },
                 vec![(
                     Arc::new(builder.build()),
-                    Some(SvgPattern::Color(Color {
-                        r: 50,
-                        g: 200,
-                        b: 100,
-                        a: 255,
-                    })),
+                    Some(SvgPattern::Color(Color { r: 50, g: 200, b: 100, a: 255, })),
                     None,
                 )],
             )
@@ -388,10 +395,14 @@ impl App {
             rounded_corner: RoundedCornerRenderer::register(&device, &mut instance.shaders),
         };
 
-        let stats_renderer = OverlayRenderer::new(&device, &queue, &OverlayOptions {
-            target_format: wgpu::TextureFormat::Bgra8Unorm,
-            .. OverlayOptions::default()
-        });
+        let stats_renderer = OverlayRenderer::new(
+            &device,
+            &queue,
+            &OverlayOptions {
+                target_format: wgpu::TextureFormat::Bgra8Unorm,
+                ..OverlayOptions::default()
+            },
+        );
 
         let overlay = Overlay::new();
 
@@ -419,17 +430,30 @@ impl App {
 
         let rectangles = Rectangles::new(&device, &mut instance.shaders);
         let tessellation = Tessellation::new(&device, &mut instance.shaders);
-        let tiling = Tiling::new(&device, &mut instance.shaders, &TilingOptions {
-            antialiasing: tiling_aa,
-        });
-        let stencil_and_cover = StencilAndCover::new(&mut instance.resources.common, &tessellation, &device, &mut instance.shaders);
+        let tiling = Tiling::new(
+            &device,
+            &mut instance.shaders,
+            &TilingOptions {
+                antialiasing: tiling_aa,
+            },
+        );
+        let stencil_and_cover = StencilAndCover::new(
+            &mut instance.resources.common,
+            &tessellation,
+            &device,
+            &mut instance.shaders,
+        );
         let wpf = Wpf::new(&device, &mut instance.shaders);
         let msaa_stroke = MsaaStroke::new(&device, &mut instance.shaders);
         let slug_factory = Slug::new(&device, &mut instance.shaders);
         let vger = Vger::new(&device, &mut instance.shaders);
-        let bands = Bands::new(&device, &mut instance.shaders, &BandsOptions {
-            antialiasing: bands_aa,
-        });
+        let bands = Bands::new(
+            &device,
+            &mut instance.shaders,
+            &BandsOptions {
+                antialiasing: bands_aa,
+            },
+        );
 
         let mut renderers = Renderers {
             tiling: tiling.new_renderer(
@@ -440,7 +464,7 @@ impl App {
                     tolerance,
                     occlusion: occlusion_mode,
                     no_opaque_batches: !occlusion_mode.cpu && !occlusion_mode.gpu,
-                }
+                },
             ),
             stencil: stencil_and_cover.new_renderer(1),
             meshes: tessellation.new_renderer(2),
@@ -503,7 +527,7 @@ impl App {
             debug_mode: 5,
         };
 
-        let graph_namespace = instance.create_bindings_namespace();
+        let render_namespace = instance.create_bindings_namespace();
 
         update_title(&window, view.fill_renderer, view.stroke_renderer, view.msaa);
 
@@ -515,7 +539,7 @@ impl App {
             surface,
             surface_desc,
             instance,
-            graph_namespace,
+            render_namespace,
             renderers,
             patterns,
             overlay,
@@ -582,7 +606,12 @@ impl App {
                 }
                 KeyCode::KeyK => {
                     view.scene_idx = (view.scene_idx + 1) % NUM_SCENES;
-                    update_title(&self.window, view.fill_renderer, view.stroke_renderer, view.msaa);
+                    update_title(
+                        &self.window,
+                        view.fill_renderer,
+                        view.stroke_renderer,
+                        view.msaa,
+                    );
                     redraw = true;
                 }
                 KeyCode::KeyJ => {
@@ -591,17 +620,33 @@ impl App {
                     } else {
                         view.scene_idx -= 1;
                     }
-                    update_title(&self.window, view.fill_renderer, view.stroke_renderer, view.msaa);
+                    update_title(
+                        &self.window,
+                        view.fill_renderer,
+                        view.stroke_renderer,
+                        view.msaa,
+                    );
                     redraw = true;
                 }
                 KeyCode::KeyF => {
                     view.fill_renderer = (view.fill_renderer + 1) % FILL_RENDERER_STRINGS.len();
-                    update_title(&self.window, view.fill_renderer, view.stroke_renderer, view.msaa);
+                    update_title(
+                        &self.window,
+                        view.fill_renderer,
+                        view.stroke_renderer,
+                        view.msaa,
+                    );
                     redraw = true;
                 }
                 KeyCode::KeyS => {
-                    view.stroke_renderer = (view.stroke_renderer + 1) % STROKE_RENDERER_STRINGS.len();
-                    update_title(&self.window, view.fill_renderer, view.stroke_renderer, view.msaa);
+                    view.stroke_renderer =
+                        (view.stroke_renderer + 1) % STROKE_RENDERER_STRINGS.len();
+                    update_title(
+                        &self.window,
+                        view.fill_renderer,
+                        view.stroke_renderer,
+                        view.msaa,
+                    );
                     redraw = true;
                 }
                 KeyCode::KeyM => {
@@ -610,7 +655,12 @@ impl App {
                         MsaaMode::Disabled => MsaaMode::Enabled,
                         MsaaMode::Enabled => MsaaMode::Auto,
                     };
-                    update_title(&self.window, view.fill_renderer, view.stroke_renderer, view.msaa);
+                    update_title(
+                        &self.window,
+                        view.fill_renderer,
+                        view.stroke_renderer,
+                        view.msaa,
+                    );
                     redraw = true;
                 }
                 KeyCode::KeyO => {
@@ -669,10 +719,12 @@ impl App {
                 }
             };
 
-            frame_view = Some(wgpu_frame.as_ref().unwrap().texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.instance.shaders.defaults.color_format()),
-                ..Default::default()
-            }));
+            frame_view = Some(wgpu_frame.as_ref().unwrap().texture.create_view(
+                &wgpu::TextureViewDescriptor {
+                    format: Some(self.instance.shaders.defaults.color_format()),
+                    ..Default::default()
+                },
+            ));
         } else {
             wgpu_frame = None;
             frame_view = None;
@@ -690,22 +742,26 @@ impl App {
         };
 
         let mut frame = self.instance.begin_frame();
-        let mut graph = FrameGraph::new(&frame, self.graph_namespace);
+        let mut stack = RenderStack::new(self.render_namespace);
 
         self.renderers.begin_frame();
 
         self.overlay.begin_frame();
 
         if self.view.debug_overlay && !render_to_png {
-
             self.overlay.style.min_group_width = 490;
 
             if self.instance.gpu_profiling_enabled {
                 let mut selection = Vec::new();
-                self.counters.select_counters([
-                    self.renderer_counters.cpu_total(),
-                    self.renderer_counters.gpu_total(),
-                ].iter().cloned(), &mut selection);
+                self.counters.select_counters(
+                    [
+                        self.renderer_counters.cpu_total(),
+                        self.renderer_counters.gpu_total(),
+                    ]
+                    .iter()
+                    .cloned(),
+                    &mut selection,
+                );
 
                 self.overlay.draw_item(&Table {
                     columns: &[
@@ -731,11 +787,16 @@ impl App {
             }
 
             let mut selection = Vec::new();
-            self.counters.select_counters([
-                self.renderer_counters.batching(),
-                self.renderer_counters.prepare(),
-                self.renderer_counters.render()
-            ].iter().cloned(), &mut selection);
+            self.counters.select_counters(
+                [
+                    self.renderer_counters.batching(),
+                    self.renderer_counters.prepare(),
+                    self.renderer_counters.render(),
+                ]
+                .iter()
+                .cloned(),
+                &mut selection,
+            );
 
             self.overlay.draw_item(&Table {
                 columns: &[
@@ -761,19 +822,25 @@ impl App {
 
             let fill_str = FILL_RENDERER_STRINGS[self.view.fill_renderer];
             let stroke_str = STROKE_RENDERER_STRINGS[self.view.stroke_renderer];
-            self.overlay.draw_item(&format!("Renderers: {fill_str}/{stroke_str}").as_str());
+            self.overlay
+                .draw_item(&format!("Renderers: {fill_str}/{stroke_str}").as_str());
             self.overlay.end_group();
 
             self.overlay.style.min_group_width = 300;
 
             selection.clear();
-            self.counters.select_counters([
-                self.renderer_counters.render_passes(),
-                self.renderer_counters.draw_calls(),
-                self.renderer_counters.uploads(),
-                self.renderer_counters.staging_buffers(),
-                self.renderer_counters.copy_ops(),
-            ].iter().cloned(), &mut selection);
+            self.counters.select_counters(
+                [
+                    self.renderer_counters.render_passes(),
+                    self.renderer_counters.draw_calls(),
+                    self.renderer_counters.uploads(),
+                    self.renderer_counters.staging_buffers(),
+                    self.renderer_counters.copy_ops(),
+                ]
+                .iter()
+                .cloned(),
+                &mut selection,
+            );
 
             self.overlay.draw_item(&Table {
                 columns: &[
@@ -788,19 +855,17 @@ impl App {
             self.overlay.push_column();
 
             selection.clear();
-            self.counters.select_counters(
-                self.wgpu_counters.all(),
-                &mut selection
-            );
+            self.counters
+                .select_counters(self.wgpu_counters.all(), &mut selection);
 
             self.overlay.draw_item(&Table {
-                    columns: &[
-                        Column::name().with_unit().label("wgpu internals"),
-                        Column::value(),
-                        Column::history_graph(),
-                    ],
-                    rows: &selection,
-                    labels: true,
+                columns: &[
+                    Column::name().with_unit().label("wgpu internals"),
+                    Column::value(),
+                    Column::history_graph(),
+                ],
+                rows: &selection,
+                labels: true,
             });
 
             self.overlay.finish();
@@ -812,40 +877,52 @@ impl App {
 
         let depth = self.z_buffer.unwrap_or(self.view.fill_renderer != TILING);
         let stencil = self.view.fill_renderer == STENCIL;
-        let msaa = if self.view.fill_renderer == TILING || self.view.fill_renderer == WPF { msaa_tiling } else { msaa_default };
+        let msaa = if self.view.fill_renderer == TILING || self.view.fill_renderer == WPF {
+            msaa_tiling
+        } else {
+            msaa_default
+        };
         let clear = !test_stuff;
 
-        let attachments = if render_to_png {
-            [
-                ColorAttachment {
-                    kind: core::resources::TextureKind::color().with_copy_src(),
-                    ..ColorAttachment::color().cleared(clear)
-                }
-            ]
-        } else {
-            [
-                ColorAttachment::color()
-                    .with_external(0, false)
-                    .cleared(clear)
-            ]
+        let root_config = RenderPassConfig {
+            msaa,
+            depth,
+            stencil,
+            attachments: [SurfaceKind::Color, SurfaceKind::None, SurfaceKind::None],
         };
-        let mut descriptor = RenderNodeDescriptor::new(size)
-            .msaa(msaa)
-            .attachments(&attachments);
-        if depth || stencil {
-            descriptor = descriptor.depth_stencil(Resource::Auto, depth, stencil);
-        }
+        let root_load_op = if clear {
+            LoadOp::Clear
+        } else {
+            LoadOp::DontCare
+        };
 
         let mut f32_buffer = frame.f32_buffer.write();
-        let mut main_surface = graph.add_render_node(&mut f32_buffer, descriptor);
-        std::mem::drop(f32_buffer);
-        graph.add_root(&main_surface);
-
-        let readback_binding = if render_to_png {
-            Some(main_surface.color(0).get_binding())
+        let root_task = if render_to_png {
+            // Render into a temporary texture managed by the stack so that it
+            // can be copied back to the CPU after the frame.
+            stack.push(
+                &mut f32_buffer,
+                &StackLevelParams {
+                    bounds: SurfaceIntRect::from_size(size),
+                    kind: core::resources::TextureKind::color_attachment().with_copy_src(),
+                    shared: true,
+                    load_op: root_load_op,
+                    msaa,
+                    depth,
+                    stencil,
+                },
+            )
         } else {
-            None
+            let target = ExternalTarget {
+                binding: BindingsId::external(0),
+                size,
+                config: root_config,
+            };
+            let task = RenderTask::new(&mut f32_buffer, size, SurfaceIntVector::zero());
+            stack.push_into(&target, task, root_load_op);
+            task
         };
+        std::mem::drop(f32_buffer);
 
         let tx = self.view.pan[0].round();
         let ty = self.view.pan[1].round();
@@ -864,16 +941,16 @@ impl App {
             self.view.fill_renderer,
             self.view.stroke_renderer,
             test_stuff,
-            &mut main_surface,
+            &mut stack,
             &mut frame,
-            &mut graph,
             &mut self.instance,
             &mut self.renderers,
             &mut self.patterns,
             transform,
         );
 
-        main_surface.finish();
+        let root_binding = stack.pop().unwrap();
+        let readback_binding = render_to_png.then_some((root_binding, root_task.target_rect));
 
         let frame_build_start = Instant::now();
         let record_time = frame_build_start - record_start;
@@ -889,8 +966,9 @@ impl App {
             );
         }
 
-        let mut encoder =
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
         let renderers = &mut [
             &mut self.renderers.tiling as &mut dyn Renderer,
@@ -904,14 +982,14 @@ impl App {
             &mut self.renderers.bands,
         ];
 
-        graph.schedule(&mut frame).unwrap();
+        stack.finish(&mut frame.passes, &mut frame.resources);
 
         // Set up the readback transfer for PNG output.
-        let readback_receiver = if let Some(binding) = readback_binding {
+        let readback_receiver = if let Some((binding, rect)) = readback_binding {
             let (sender, receiver) = std::sync::mpsc::channel();
             frame.passes.push_transfer(Transfer::ReadbackTexture {
                 src: binding,
-                rect: None,
+                rect: Some(rect),
                 callback: Some(Box::new(move |result| {
                     let readback = result.unwrap();
                     let mut data = Vec::with_capacity(readback.data.len());
@@ -933,13 +1011,9 @@ impl App {
         } else {
             &[frame_view.as_ref()]
         };
-        let stats = self.instance.render_frame(
-            frame,
-            &[],
-            external_attachments,
-            &mut encoder,
-            renderers
-        );
+        let stats =
+            self.instance
+                .render_frame(frame, &[], external_attachments, &mut encoder, renderers);
 
         if self.view.debug_overlay && !render_to_png {
             let fv = frame_view.as_ref().unwrap();
@@ -973,10 +1047,12 @@ impl App {
                 match receiver.try_recv() {
                     Ok(result) => break result,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        self.device.poll(wgpu::PollType::Wait {
-                            timeout: Some(Duration::from_millis(100)),
-                            submission_index: None,
-                        }).unwrap();
+                        self.device
+                            .poll(wgpu::PollType::Wait {
+                                timeout: Some(Duration::from_millis(100)),
+                                submission_index: None,
+                            })
+                            .unwrap();
                     }
                     Err(e) => panic!("Readback failed: {:?}", e),
                 }
@@ -1010,12 +1086,16 @@ impl App {
         self.counters.set(self.renderer_counters.gpu_total(), self.instance.previous_gpu_time);
         self.counters.set(self.renderer_counters.render_passes(), stats.render_passes as f32);
         self.counters.set(self.renderer_counters.draw_calls(), stats.draw_calls as f32);
-        self.counters.set(self.renderer_counters.uploads(), stats.uploads.bytes as f32 / 1000.0);
-        self.counters.set(self.renderer_counters.copy_ops(), stats.uploads.copy_ops as f32);
-        self.counters.set(self.renderer_counters.staging_buffers(), stats.staging_buffers as f32);
+        self.counters.set(self.renderer_counters.uploads(), stats.uploads.bytes as f32 / 1000.0, );
+        self.counters.set(self.renderer_counters.copy_ops(), stats.uploads.copy_ops as f32, );
+        self.counters.set(self.renderer_counters.staging_buffers(), stats.staging_buffers as f32, );
 
         let wgpu_counters = self.device.get_internal_counters();
-        debug_overlay::update_wgpu_internal_counters(&mut self.counters, self.wgpu_counters, &wgpu_counters);
+        debug_overlay::update_wgpu_internal_counters(
+            &mut self.counters,
+            self.wgpu_counters,
+            &wgpu_counters,
+        );
 
         self.counters.update();
 
@@ -1055,7 +1135,6 @@ fn main() {
     color_backtrace::install();
     profiling::register_thread!("Main");
 
-
     let event_loop = EventLoop::new().unwrap();
     event_loop.set_control_flow(ControlFlow::Wait);
 
@@ -1068,9 +1147,8 @@ fn paint_scene(
     fill_renderer: usize,
     stroke_renderer: usize,
     testing: bool,
-    surface: &mut RenderNode,
+    stack: &mut RenderStack,
     frame: &mut Frame,
-    graph: &mut FrameGraph,
     _instance: &mut Instance,
     renderers: &mut Renderers,
     patterns: &mut Patterns,
@@ -1085,14 +1163,22 @@ fn paint_scene(
                 to: point(100.0, 1500.0),
                 extend_mode: ExtendMode::Clamp,
                 stops: &[
-                    GradientStop { color: Color { r: 10, g: 50, b: 250, a: 255 }.to_colorf(), offset: 0.0 },
-                    GradientStop { color: Color { r: 50, g: 0, b: 50, a: 255 }.to_colorf(), offset: 1.0 },
+                    GradientStop {
+                        color: Color { r: 10, g: 50, b: 250, a: 255, }.to_colorf(),
+                        offset: 0.0,
+                    },
+                    GradientStop {
+                        color: Color { r: 50, g: 0, b: 50, a: 255, }.to_colorf(),
+                        offset: 1.0,
+                    },
                 ],
             }
             .transformed(&frame.transforms.identity().matrix().to_untyped()),
         );
 
-        renderers.tiling.fill_surface(&mut surface.ctx(), &frame.transforms.identity(), gradient);
+        renderers
+            .tiling
+            .fill_surface(&mut stack.ctx(), &frame.transforms.identity(), gradient);
     }
 
     // Doing a minimal amount of work to de-duplicate patterns avoids
@@ -1100,31 +1186,29 @@ fn paint_scene(
     let mut color_cache: Cache<Color, BuiltPattern, 4> = Cache::new();
     let mut stroker = stroke::Stroker::new();
 
+    let mut ctx = stack.ctx();
+
     let transform = frame.transforms.get(view_transform);
     for (path, fill, stroke) in paths {
         if let Some(fill) = fill {
             let pattern = match fill {
-                &SvgPattern::Color(color) => {
-                    *color_cache.get(color, || patterns.colors.add(color))
-                }
-                SvgPattern::LinearGradient {
-                    stops,
-                    from,
-                    to,
-                } => patterns.gradients.add_linear(
+                &SvgPattern::Color(color) => *color_cache.get(color, || patterns.colors.add(color)),
+                SvgPattern::LinearGradient { stops, from, to } => patterns.gradients.add_linear(
                     &mut f32_buffer,
                     &LinearGradientDescriptor {
                         stops: &stops,
                         extend_mode: ExtendMode::Clamp,
                         from: *from,
-                        to: *to
+                        to: *to,
                     }
                     .transformed(&transform.matrix().to_untyped()),
                 ),
             };
 
             let path = FilledPath::new(path.clone());
-            renderers.fill(fill_renderer).fill_path(&mut surface.ctx(), transform, path, pattern);
+            renderers
+                .fill(fill_renderer)
+                .fill_path(&mut ctx, transform, path, pattern);
         }
 
         if let Some(stroke) = stroke {
@@ -1146,11 +1230,7 @@ fn paint_scene(
                     }
                     *color_cache.get(color, || patterns.colors.add(color))
                 }
-                SvgPattern::LinearGradient {
-                    stops,
-                    from,
-                    to,
-                } => {
+                SvgPattern::LinearGradient { stops, from, to } => {
                     let mut adjusted_stops = Vec::new();
                     if alpha_adjust < 0.9961 {
                         adjusted_stops.reserve(stops.len());
@@ -1159,7 +1239,10 @@ fn paint_scene(
                             let mut color = stop.color;
                             color.a = color.a * alpha_adjust;
                             max_a = max_a.max(color.a);
-                            adjusted_stops.push(GradientStop { color, offset: stop.offset });
+                            adjusted_stops.push(GradientStop {
+                                color,
+                                offset: stop.offset,
+                            });
                         }
                         if max_a < 1.0 / 255.0 {
                             continue;
@@ -1178,7 +1261,7 @@ fn paint_scene(
                             stops,
                             extend_mode: ExtendMode::Clamp,
                             from: *from,
-                            to: *to
+                            to: *to,
                         }
                         .transformed(&transform.matrix().to_untyped()),
                     )
@@ -1187,7 +1270,13 @@ fn paint_scene(
 
             match stroke_renderer {
                 crate::INSTANCED => {
-                    renderers.msaa_strokes.stroke_path(&mut surface.ctx(), transform, path.clone(), pattern, width);
+                    renderers.msaa_strokes.stroke_path(
+                        &mut ctx,
+                        transform,
+                        path.clone(),
+                        pattern,
+                        width,
+                    );
                 }
                 crate::STROKE_TO_FILL => {
                     let w = width * 0.5;
@@ -1204,7 +1293,9 @@ fn paint_scene(
 
                     let stroked_path = stroked_path.build();
                     let path = FilledPath::new(Arc::new(stroked_path));
-                    renderers.fill(fill_renderer).fill_path(&mut surface.ctx(), transform, path, pattern);
+                    renderers
+                        .fill(fill_renderer)
+                        .fill_path(&mut ctx, transform, path, pattern);
                 }
                 _ => {
                     unimplemented!();
@@ -1214,7 +1305,6 @@ fn paint_scene(
     }
 
     if testing {
-
         let tx2 = frame.transforms.get_mut(frame.transforms.root_id());
         let transform_handle = tx2.request_gpu_handle(&mut f32_buffer);
 
@@ -1222,23 +1312,23 @@ fn paint_scene(
         let step = 0.8 / 128.0;
         let mut offset = 0.1;
         many_stops.push(GradientStop {
-            color: Color { r: 100, g: 10, b: 10, a: 255 }.to_colorf(),
+            color: Color { r: 100, g: 10, b: 10, a: 255, }.to_colorf(),
             offset,
         });
         for i in 0..63 {
             many_stops.push(GradientStop {
-                color: Color { r: 20, g: 0, b: 0, a: 255 }.to_colorf(),
+                color: Color { r: 20, g: 0, b: 0, a: 255, }.to_colorf(),
                 offset,
             });
             offset += step;
             many_stops.push(GradientStop {
-                color: Color { r: 200, g: 200, b: 255, a: 255 }.to_colorf(),
+                color: Color { r: 200, g: 200, b: 255, a: 255, }.to_colorf(),
                 offset,
             });
             offset += step;
         }
         many_stops.push(GradientStop {
-            color: Color { r: 10, g: 10, b: 100, a: 255 }.to_colorf(),
+            color: Color { r: 10, g: 10, b: 100, a: 255, }.to_colorf(),
             offset,
         });
 
@@ -1253,25 +1343,40 @@ fn paint_scene(
                 //focal: Some(point(250.0, 800.0)),
                 focal: None,
                 scale: Vector::new(1.0, 1.0),
-            }
+            },
         );
         use std::f32::consts::PI;
         let conic = patterns.gradients.add_conic(
             &mut f32_buffer,
             &ConicGradientDescriptor {
                 stops: &[
-                    GradientStop { color: Color { r: 255, g: 255, b: 255, a: 255, }.to_colorf(), offset: 0.1 },
-                    GradientStop { color: Color { r: 0, g: 0, b: 0, a: 255, }.to_colorf(), offset: 0.1 },
-                    GradientStop { color: Color { r: 0, g: 0, b: 250, a: 255, }.to_colorf(), offset: 0.5 },
-                    GradientStop { color: Color { r: 255, g: 30, b: 100, a: 255, }.to_colorf(), offset: 0.5 },
-                    GradientStop { color: Color { r: 0, g: 160, b: 20, a: 255, }.to_colorf(), offset: 0.9 },
+                    GradientStop {
+                        color: Color { r: 255, g: 255, b: 255, a: 255, }.to_colorf(),
+                        offset: 0.1,
+                    },
+                    GradientStop {
+                        color: Color { r: 0, g: 0, b: 0, a: 255, }.to_colorf(),
+                        offset: 0.1,
+                    },
+                    GradientStop {
+                        color: Color { r: 0, g: 0, b: 250, a: 255, }.to_colorf(),
+                        offset: 0.5,
+                    },
+                    GradientStop {
+                        color: Color { r: 255, g: 30, b: 100, a: 255, }.to_colorf(),
+                        offset: 0.5,
+                    },
+                    GradientStop {
+                        color: Color { r: 0, g: 160, b: 20, a: 255, }.to_colorf(),
+                        offset: 0.9,
+                    },
                 ],
                 start_angle: PI,
                 end_angle: 2.0 * PI,
                 extend_mode: ExtendMode::Repeat,
                 center: point(250.0, 750.0),
                 scale: Vector::new(1.0, 1.0),
-            }
+            },
         );
         let linear = patterns.gradients.add_linear(
             &mut f32_buffer,
@@ -1280,28 +1385,44 @@ fn paint_scene(
                 to: point(0.0, 900.0),
                 extend_mode: ExtendMode::Repeat,
                 stops: &[
-                    GradientStop { color: Color { r: 255, g: 0, b: 0, a: 255, }.to_colorf(), offset: 0.2 },
-                    GradientStop { color: Color { r: 0, g: 255, b: 0, a: 255, }.to_colorf(), offset: 0.4 },
-                    GradientStop { color: Color { r: 0, g: 0, b: 255, a: 255, }.to_colorf(), offset: 0.6 },
-                ]
+                    GradientStop {
+                        color: Color { r: 255, g: 0, b: 0, a: 255, }.to_colorf(),
+                        offset: 0.2,
+                    },
+                    GradientStop {
+                        color: Color { r: 0, g: 255, b: 0, a: 255, }.to_colorf(),
+                        offset: 0.4,
+                    },
+                    GradientStop {
+                        color: Color { r: 0, g: 0, b: 255, a: 255, }.to_colorf(),
+                        offset: 0.6,
+                    },
+                ],
             },
         );
 
-        let mut atlas = graph.add_atlas_render_node(
-            &mut f32_buffer,
-            RenderNodeDescriptor::new(SurfaceIntSize::new(1024, 1024))
-                .attachments(&[ColorAttachment::color().cleared(true)])
-        );
-
-        surface.read(atlas.color(0));
+        let atlas_kind = core::resources::TextureKind::color_attachment();
         let task1_bounds = SurfaceIntRect::from_origin_and_size(
             SurfaceIntPoint::new(-10, 0),
             SurfaceIntSize::new(150, 200),
         );
-        let mut task_ctx1 = atlas.allocate(&mut f32_buffer, &task1_bounds).unwrap();
-        let task_id1 = task_ctx1.render_task;
+        let atlas_task1 = stack.push(
+            &mut f32_buffer,
+            &StackLevelParams {
+                bounds: task1_bounds,
+                kind: atlas_kind,
+                shared: true,
+                load_op: LoadOp::Clear,
+                msaa: false,
+                depth: false,
+                stencil: false,
+            },
+        );
+        let task_id1 = atlas_task1.gpu_address;
 
-        let rotated = frame.transforms.add(&LocalToSurfaceTransform::rotation(Angle::radians(0.2)));
+        let rotated = frame
+            .transforms
+            .add(&LocalToSurfaceTransform::rotation(Angle::radians(0.2)));
         let r = frame.transforms.get_mut(rotated);
 
         let ninepatch = LocalNinePatch::new(
@@ -1309,10 +1430,14 @@ fn paint_scene(
                 min: point(20.0, 20.0),
                 max: point(120.0, 195.0),
             },
-            20.0, 30.0, 40.0, 50.0
+            20.0,
+            30.0,
+            40.0,
+            50.0,
         );
-        ninepatch.for_each_segment(
-            &mut |rect, side| {
+        {
+            let mut task_ctx1 = stack.ctx();
+            ninepatch.for_each_segment(&mut |rect, side| {
                 renderers.rectangles.fill_transformed_rect(
                     &mut task_ctx1,
                     r,
@@ -1321,31 +1446,45 @@ fn paint_scene(
                     gradient,
                     &mut f32_buffer,
                 );
-            }
-        );
+            });
+        }
+        let atlas_binding = stack.pop().unwrap();
 
         let bounds = SurfaceIntRect::from_origin_and_size(
             SurfaceIntPoint::new(300, 0),
             SurfaceIntSize::new(100, 100),
         );
-        let mut task_ctx2 = atlas.allocate(&mut f32_buffer, &bounds).unwrap();
-        let task_id2 = task_ctx2.render_task;
-
-        renderers.rectangles.fill_rect(
-            &mut task_ctx2,
-            &SurfaceRect {
-                min: point(-10.0, -10.0),
-                max: point(500.0, 500.0),
+        let atlas_task2 = stack.push(
+            &mut f32_buffer,
+            &StackLevelParams {
+                bounds,
+                kind: atlas_kind,
+                shared: true,
+                load_op: LoadOp::DontCare,
+                msaa: false,
+                depth: false,
+                stencil: false,
             },
-            Sides::LEFT | Sides::RIGHT | Sides::ALL,
-            gradient,
         );
+        let task_id2 = atlas_task2.gpu_address;
 
-        let task1_dst_rect = SurfaceRect::from_origin_and_size(
-            point(50.0, 900.0),
-            task1_bounds.size().to_f32(),
-        );
-        let atlas_binding = atlas.color(0).get_binding();
+        {
+            let mut task_ctx2 = stack.ctx();
+            renderers.rectangles.fill_rect(
+                &mut task_ctx2,
+                &SurfaceRect {
+                    min: point(-10.0, -10.0),
+                    max: point(500.0, 500.0),
+                },
+                Sides::LEFT | Sides::RIGHT | Sides::ALL,
+                gradient,
+            );
+        }
+        let atlas_binding2 = stack.pop().unwrap();
+        debug_assert_eq!(atlas_binding, atlas_binding2);
+
+        let task1_dst_rect =
+            SurfaceRect::from_origin_and_size(point(50.0, 900.0), task1_bounds.size().to_f32());
         let img_src = patterns.textures.sample_rect(
             &mut f32_buffer,
             atlas_binding,
@@ -1354,12 +1493,9 @@ fn paint_scene(
             0.7,
             false,
         );
-        renderers.rectangles.fill_rect(
-            &mut surface.ctx(),
-            &task1_dst_rect,
-            Sides::ALL,
-            img_src,
-        );
+        renderers
+            .rectangles
+            .fill_rect(&mut stack.ctx(), &task1_dst_rect, Sides::ALL, img_src);
 
         let img_bounds = SurfaceRect {
             min: point(260.0, 1000.0),
@@ -1373,38 +1509,31 @@ fn paint_scene(
             0.5,
             false,
         );
-        renderers.rectangles.fill_rect(
-            &mut surface.ctx(),
-            &img_bounds,
-            Sides::ALL,
-            img_src,
-        );
+        renderers
+            .rectangles
+            .fill_rect(&mut stack.ctx(), &img_bounds, Sides::ALL, img_src);
 
-        let stretched = frame.transforms.add(&LocalToSurfaceTransform::scale(1.0, 1.0));
+        let stretched = frame
+            .transforms
+            .add(&LocalToSurfaceTransform::scale(1.0, 1.0));
         let stretched = frame.transforms.get_mut(stretched);
         let rect = LocalRect {
             min: point(810.0, 1000.0),
             max: point(1020.0, 1100.0),
         };
-        let rounded_rect = patterns.rounded_corner.non_uniform(
-            &mut f32_buffer,
-            &rect,
-            20.0,
-            30.0,
-            40.0,
-            1350.0,
-        );
+        let rounded_rect =
+            patterns
+                .rounded_corner
+                .non_uniform(&mut f32_buffer, &rect, 20.0, 30.0, 40.0, 1350.0);
 
         renderers.rectangles.fill_transformed_rect(
-            &mut surface.ctx(),
+            &mut stack.ctx(),
             stretched,
             &rect,
             Sides::ALL,
             rounded_rect,
             &mut f32_buffer,
         );
-
-        atlas.finish();
 
         let mut builder = core::path::Path::builder();
         builder.begin(point(600.0, 0.0));
@@ -1415,24 +1544,22 @@ fn paint_scene(
 
         let fill: FilledPath = builder.build().into();
         renderers.fill(fill_renderer).fill_path(
-            &mut surface.ctx(),
+            &mut stack.ctx(),
             frame.transforms.identity(),
-            fill,//.inverted(),
-            patterns.checkerboards.add(
-                &mut f32_buffer,
-                &Checkerboard {
-                    color0: Color {
-                        r: 10,
-                        g: 100,
-                        b: 250,
-                        a: 50,
-                    },
-                    color1: Color { r: 255, g: 255, b: 255, a: 100 },
-                    scale: 25.0,
-                    offset: point(0.0, 0.0),
-                }
-                .transformed(&frame.transforms.identity().matrix().to_untyped()),
-            ).with_blend_mode(BlendMode::Screen),
+            fill, //.inverted(),
+            patterns
+                .checkerboards
+                .add(
+                    &mut f32_buffer,
+                    &Checkerboard {
+                        color0: Color { r: 10, g: 100, b: 250, a: 50, },
+                        color1: Color { r: 255, g: 255, b: 255, a: 100, },
+                        scale: 25.0,
+                        offset: point(0.0, 0.0),
+                    }
+                    .transformed(&frame.transforms.identity().matrix().to_untyped()),
+                )
+                .with_blend_mode(BlendMode::Screen),
         );
 
         let mut p = Path::builder();
@@ -1500,10 +1627,15 @@ fn paint_scene(
         if false {
             let transform = frame.transforms.get(view_transform);
             let offset_path = builder2.build();
-            renderers.tiling.fill_path(&mut surface.ctx(), transform, offset_path.clone(), patterns.colors.add(Color::RED));
+            renderers.tiling.fill_path(
+                &mut stack.ctx(),
+                transform,
+                offset_path.clone(),
+                patterns.colors.add(Color::RED),
+            );
 
             renderers.meshes.stroke_path(
-                &mut surface.ctx(),
+                &mut stack.ctx(),
                 transform,
                 offset_path.clone(),
                 1.0,
@@ -1515,7 +1647,7 @@ fn paint_scene(
                 }),
             );
             renderers.meshes.stroke_path(
-                &mut surface.ctx(),
+                &mut stack.ctx(),
                 transform,
                 path_to_offset.clone(),
                 1.0,
@@ -1535,7 +1667,13 @@ fn paint_scene(
             b.quadratic_bezier_to(point(200.0, 110.0), point(200.0, 200.0));
             b.quadratic_bezier_to(point(200.0, 300.0), point(110.0, 200.0));
             b.end(false);
-            renderers.meshes.stroke_path(&mut surface.ctx(), transform, b.build(), 1.0, patterns.colors.add(Color::BLACK));
+            renderers.meshes.stroke_path(
+                &mut stack.ctx(),
+                transform,
+                b.build(),
+                1.0,
+                patterns.colors.add(Color::BLACK),
+            );
 
             let green = patterns.colors.add(Color::GREEN);
             let blue = patterns.colors.add(Color::BLUE);
@@ -1544,7 +1682,7 @@ fn paint_scene(
                 match evt {
                     PathEvent::Begin { at } => {
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: at.cast_unit(),
@@ -1556,7 +1694,7 @@ fn paint_scene(
                     }
                     PathEvent::Line { to, .. } => {
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: to.cast_unit(),
@@ -1568,7 +1706,7 @@ fn paint_scene(
                     }
                     PathEvent::Quadratic { ctrl, to, .. } => {
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: ctrl.cast_unit(),
@@ -1578,7 +1716,7 @@ fn paint_scene(
                             blue,
                         );
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: to.cast_unit(),
@@ -1588,11 +1726,9 @@ fn paint_scene(
                             white,
                         );
                     }
-                    PathEvent::Cubic {
-                        ctrl1, ctrl2, to, ..
-                    } => {
+                    PathEvent::Cubic { ctrl1, ctrl2, to, .. } => {
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: ctrl1.cast_unit(),
@@ -1602,7 +1738,7 @@ fn paint_scene(
                             blue,
                         );
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: ctrl2.cast_unit(),
@@ -1612,7 +1748,7 @@ fn paint_scene(
                             blue,
                         );
                         renderers.meshes.fill_circle(
-                            &mut surface.ctx(),
+                            &mut stack.ctx(),
                             transform,
                             Circle {
                                 center: to.cast_unit(),
@@ -1657,9 +1793,9 @@ pub struct Demo {
 }
 
 fn update_title(window: &Window, fill_renderer: usize, stroke_renderer: usize, msaa: MsaaMode) {
-    let title = format!("Demo - fill: {}, stroke: {}, msaa: {msaa:?}",
-        FILL_RENDERER_STRINGS[fill_renderer],
-        STROKE_RENDERER_STRINGS[stroke_renderer],
+    let title = format!(
+        "Demo - fill: {}, stroke: {}, msaa: {msaa:?}",
+        FILL_RENDERER_STRINGS[fill_renderer], STROKE_RENDERER_STRINGS[stroke_renderer],
     );
     window.set_title(&title);
 }
@@ -1689,7 +1825,12 @@ impl SourceTexture {
         desc: &wgpu::TextureDescriptor,
         data: &[u8],
     ) -> Self {
-        let handle = device.create_texture_with_data(queue, desc, wgpu::util::TextureDataOrder::default(), data);
+        let handle = device.create_texture_with_data(
+            queue,
+            desc,
+            wgpu::util::TextureDataOrder::default(),
+            data,
+        );
         let view = handle.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("source texture"),
@@ -1811,9 +1952,7 @@ impl<K: PartialEq, T, const N: usize> Cache<K, T, N> {
             self.cursor = (self.cursor + 1) % N;
         }
 
-        unsafe {
-            self.items[idx].assume_init_ref()
-        }
+        unsafe { self.items[idx].assume_init_ref() }
     }
 }
 
@@ -1848,7 +1987,13 @@ fn simple_cache() {
 }
 
 pub trait FillPath {
-    fn fill_path(&mut self, ctx: &mut RenderPassContext, transform: &Transform, path: FilledPath, pattern: BuiltPattern);
+    fn fill_path(
+        &mut self,
+        ctx: &mut RenderPassContext,
+        transform: &Transform,
+        path: FilledPath,
+        pattern: BuiltPattern,
+    );
 }
 
 impl FillPath for TileRenderer {

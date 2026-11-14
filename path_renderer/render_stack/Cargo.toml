@@ -1,0 +1,8 @@
+[package]
+name = "render_stack"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+core = { path = "../core" }
+guillotiere = { version = "0.6.2" }

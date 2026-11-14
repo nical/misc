@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 core = { path = "../core" }
-render_graph = { path = "../render_graph" }
+render_stack = { path = "../render_stack" }
 resource_cache = { path = "../resource_cache" }
 
 tess = { path = "../renderers/tess" }
