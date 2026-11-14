@@ -1,0 +1,780 @@
+use core::instance::{FrameResources, Passes};
+use core::render_pass::{BuiltRenderPass, RenderPassBuilder, RenderPassContext, ColorAttachment};
+use core::{BindingsId, BindingsNamespace, RenderPassConfig, SurfaceKind, units::*};
+use core::render_task::{RenderTask, RenderTaskAdress};
+use core::resources::{ResourceKey, TextureKind};
+use core::gpu::GpuBufferWriter;
+
+use guillotiere::SimpleAtlasAllocator;
+
+type ResourceIndex = u16;
+
+pub struct RenderStack {
+    levels: Vec<StackLevel>,
+    current: usize,
+    resources: Vec<ResourceKey>,
+    /// Render passes that were flushed before calling finish.
+    built_render_passes: Vec<BuiltRenderPass>,
+    bindings_namespace: BindingsNamespace,
+}
+
+impl RenderStack {
+    pub fn new(namespace: BindingsNamespace) -> Self {
+        let mut levels = Vec::with_capacity(8);
+        // Push a dummy root level so that the current level
+        // always points to a valid index.
+        levels.push(StackLevel {
+            allocator: None,
+            pass: RenderPassBuilder::new(),
+            current_render_task: None,
+            kind: None,
+            config: RenderPassConfig::default(),
+            size: SurfaceIntSize::zero(),
+            binding: None,
+            msaa_binding: None,
+            depth_stencil_binding: None,
+            load_op: LoadOp::DontCare,
+            parent: 0,
+        });
+
+        RenderStack {
+            levels,
+            resources: Vec::new(),
+            current: 0,
+            built_render_passes: Vec::with_capacity(16),
+            bindings_namespace: namespace,
+        }
+    }
+
+    /// Push a level that renders into a temporary resource managed by the stack.
+    pub fn push(
+        &mut self,
+        f32_buffer: &mut GpuBufferWriter,
+        params: &StackLevelParams,
+    ) -> RenderTask {
+        if !params.shared {
+            todo!()
+        }
+
+        debug_assert!(
+            !params.kind.is_depth_stencil() && !params.kind.is_msaa(),
+            "Pooled levels describe the resolved color or alpha target"
+        );
+
+        let config = RenderPassConfig {
+            msaa: params.msaa,
+            depth: params.depth,
+            stencil: params.stencil,
+            attachments: [surface_kind(params.kind), SurfaceKind::None, SurfaceKind::None],
+        };
+
+        // Look for the next compatible stack level.
+        let mut lvl = self.current + 1;
+        while lvl < self.levels.len() {
+            let level = &self.levels[lvl];
+            if level.kind == Some(params.kind) && level.config == config {
+                break;
+            }
+
+            lvl += 1;
+        }
+
+        // If we couldn't find a compatible level, add one.
+        if lvl >= self.levels.len() {
+            // TODO: Don't hard-code the resource size.
+            let resource_size = SurfaceIntSize::new(2048, 2048);
+
+            // A push lands on the nearest compatible level above the current
+            // one, so the new level can only be read by levels between it and
+            // the nearest compatible level below it (inclusive). If there is
+            // none, any level can read it. Passes run from the top level down,
+            // so the new level's texture only has to differ from the textures
+            // of these potential readers: other levels using the same texture
+            // are either done reading before it is written, or written after
+            // all of its readers have run.
+            let readers_start = self.levels.iter()
+                .rposition(|level| level.kind == Some(params.kind) && level.config == config)
+                .unwrap_or(0);
+
+            // Pick from an available resource, or create one.
+            let mut resource_index = None;
+            for (idx, resource) in self.resources.iter().enumerate() {
+                let binding = Some(BindingsId::new(
+                    self.bindings_namespace,
+                    idx as ResourceIndex,
+                ));
+                if let Some((kind, size)) = resource.as_texture() {
+                    let forbidden = self.levels[readers_start..].iter()
+                        .any(|level| level.binding == binding);
+                    if !forbidden
+                        && kind == params.kind
+                        && size.contains(params.bounds.size()) {
+
+                        resource_index = Some(idx);
+                        break;
+                    }
+                }
+            }
+
+            let resource_index = resource_index.unwrap_or_else(|| {
+                let idx = self.resources.len();
+                self.resources.push(ResourceKey::texture(params.kind, resource_size));
+
+                idx
+            });
+
+            let binding = BindingsId::new(
+                self.bindings_namespace,
+                resource_index as ResourceIndex,
+            );
+
+            // TODO: Don't use default atlas configuration.
+            let allocator = SimpleAtlasAllocator::new(resource_size.cast_unit());
+
+            let level = self.new_level(resource_size, config, binding, Some((params.kind, allocator)));
+            self.levels.push(level);
+        }
+
+        let level = &mut self.levels[lvl];
+        let allocator = level.allocator.as_mut().unwrap();
+        if let Some(alloc) = allocator.allocate(params.bounds.size().cast_unit()) {
+            let offset = alloc.min.cast_unit().to_f32().to_vector();
+            let task = RenderTask::new_sub_task(f32_buffer, &params.bounds, offset, level.size);
+            // Pooled resources have no content worth preserving, so a load is
+            // treated as a clear.
+            if params.load_op != LoadOp::DontCare {
+                level.load_op = LoadOp::Clear;
+            }
+            self.push_impl(lvl, task);
+
+            return task;
+        }
+
+        self.current = lvl;
+        self.flush();
+
+        todo!()
+    }
+
+    /// Push a level that renders into an external target.
+    ///
+    /// The caller is responsible for the placement of the render task in the
+    /// target, which lets it manage atlases that outlive the frame.
+    ///
+    /// `load_op` specifies what happens to the existing content of the target
+    /// at the start of the pass. Several pushes into the same level are
+    /// batched into one pass, so their load operations are merged (see
+    /// `LoadOp::merge`).
+    pub fn push_into(&mut self, target: &ExternalTarget, task: RenderTask, load_op: LoadOp) {
+        let mut lvl = self.current + 1;
+        while lvl < self.levels.len() {
+            if self.levels[lvl].binding == Some(target.binding) {
+                break;
+            }
+
+            lvl += 1;
+        }
+
+        if lvl >= self.levels.len() {
+            let level = self.new_level(target.size, target.config, target.binding, None);
+            self.levels.push(level);
+        }
+
+        let level = &mut self.levels[lvl];
+        debug_assert_eq!(level.size, target.size);
+        debug_assert_eq!(level.config, target.config);
+        level.load_op = level.load_op.merge(load_op);
+        // The multisampled attachment is a transient resource shared with
+        // other levels, so there is nothing to load from it.
+        debug_assert!(
+            !(level.config.msaa && level.load_op == LoadOp::Load),
+            "LoadOp::Load is not supported with msaa"
+        );
+        self.push_impl(lvl, task);
+    }
+
+    /// Create a level with its transient msaa and depth-stencil attachments.
+    ///
+    /// `pooled` holds the texture kind and atlas allocator of pooled levels.
+    fn new_level(
+        &mut self,
+        size: SurfaceIntSize,
+        config: RenderPassConfig,
+        binding: BindingsId,
+        pooled: Option<(TextureKind, SimpleAtlasAllocator)>,
+    ) -> StackLevel {
+        debug_assert!(config.attachments[1] == SurfaceKind::None);
+        debug_assert!(config.attachments[2] == SurfaceKind::None);
+
+        let color_kind = TextureKind::from_surface_kind(config.attachments[0]).with_attachment();
+        let msaa_binding = config.msaa.then(|| {
+            self.transient_attachment(color_kind.with_msaa(true), size)
+        });
+        let depth_stencil_binding = (config.depth || config.stencil).then(|| {
+            self.transient_attachment(
+                TextureKind::depth_stencil().with_attachment().with_msaa(config.msaa),
+                size,
+            )
+        });
+
+        let (kind, allocator) = pooled.unzip();
+        StackLevel {
+            kind,
+            allocator,
+            pass: begin_pass(size, config),
+            current_render_task: None,
+            config,
+            size,
+            binding: Some(binding),
+            msaa_binding,
+            depth_stencil_binding,
+            load_op: LoadOp::DontCare,
+            parent: 0,
+        }
+    }
+
+    /// Get or create a transient attachment.
+    ///
+    /// The content of msaa and depth-stencil attachments is discarded at the
+    /// end of each pass and never read by other levels, so all levels share
+    /// a single resource per kind and size.
+    fn transient_attachment(&mut self, kind: TextureKind, size: SurfaceIntSize) -> BindingsId {
+        let idx = self.resources.iter()
+            .position(|resource| resource.as_texture() == Some((kind, size)))
+            .unwrap_or_else(|| {
+                self.resources.push(ResourceKey::texture(kind, size));
+                self.resources.len() - 1
+            });
+
+        BindingsId::new(self.bindings_namespace, idx as ResourceIndex)
+    }
+
+    fn push_impl(&mut self, lvl: usize, task: RenderTask) {
+        debug_assert!(lvl > self.current);
+        let level = &mut self.levels[lvl];
+        level.parent = self.current;
+        level.pass.set_render_task(&task);
+        level.current_render_task = Some(task);
+        self.current = lvl;
+    }
+
+    pub fn pop(&mut self) -> Result<BindingsId, RenderStackError> {
+        if self.current < 1 {
+            return Err(RenderStackError::UnbalancedStack);
+        }
+
+        let level = &self.levels[self.current];
+        self.current = level.parent;
+
+        Ok(level.binding.unwrap())
+    }
+
+    /// The context for drawing into the current level's render task.
+    pub fn ctx(&mut self) -> RenderPassContext<'_> {
+        debug_assert!(self.current > 0, "No level has been pushed");
+        self.levels[self.current].pass.ctx()
+    }
+
+    pub fn current_render_task(&self) -> Option<&RenderTask> {
+        self.levels[self.current].current_render_task.as_ref()
+    }
+
+    pub fn flush(&mut self) {
+        let mut passes = std::mem::take(&mut self.built_render_passes);
+        passes.reserve(self.levels.len() - self.current);
+        self.flush_into(&mut |built_pass| passes.push(built_pass));
+        self.built_render_passes = passes;
+    }
+
+    fn flush_into(&mut self, out_passes: &mut dyn FnMut(BuiltRenderPass)) {
+        while self.levels.len() > self.current + 1 {
+            let level = self.levels.last_mut().unwrap();
+            let mut built_pass = level.pass.end();
+            built_pass.set_color_attachments(&[
+                ColorAttachment {
+                    non_msaa: level.binding,
+                    msaa: level.msaa_binding,
+                    load: level.load_op == LoadOp::Load,
+                    // With msaa, the operations apply to the multisampled
+                    // attachment which is resolved into the non-msaa one and
+                    // then discarded.
+                    store: !level.config.msaa,
+                    clear: level.load_op == LoadOp::Clear,
+                },
+            ]);
+            built_pass.set_depth_stencil_attachment(level.depth_stencil_binding);
+            out_passes(built_pass);
+            self.levels.pop();
+        }
+    }
+
+    pub fn finish(mut self, passes: &mut Passes, resources: &mut FrameResources) {
+        // Push render passes we have previously flushed (if any)
+        for built_pass in self.built_render_passes.drain(..) {
+            passes.push_render_pass(built_pass);
+        }
+
+        // Flush the rest of the render passes.
+        self.flush_into(&mut |built_pass| passes.push_render_pass(built_pass));
+
+        // Build the resource table.
+        let mut resource_table = Vec::with_capacity(self.resources.len());
+        for resource in &self.resources {
+            resource_table.push(resources.allocate(*resource));
+        }
+        for (resource_index, key) in resource_table.iter().zip(self.resources.iter()) {
+            resources.free(*key, *resource_index);
+        }
+        resources.set_resource_table(self.bindings_namespace, resource_table);
+    }
+}
+
+pub struct StackLevelParams {
+    pub bounds: SurfaceIntRect,
+    pub kind: TextureKind,
+    pub shared: bool,
+    /// What the pushed render task expects of the content of its allocation
+    /// at the start of the pass.
+    ///
+    /// Pooled resources are reused, so `Load` is treated as `Clear`. The level
+    /// is cleared unless all of the pushes into it use `DontCare`.
+    pub load_op: LoadOp,
+    pub msaa: bool,
+    pub depth: bool,
+    pub stencil: bool,
+}
+
+/// What happens to the existing content of a render target at the start of a
+/// pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LoadOp {
+    /// The content is undefined.
+    DontCare,
+    /// The content is preserved.
+    Load,
+    /// The content is cleared.
+    Clear,
+}
+
+impl LoadOp {
+    /// Combine the load operations of two pushes into the same pass.
+    ///
+    /// `DontCare` defers to the other operation. Mixing `Load` and `Clear`
+    /// is a logic error because the clear would discard the content that the
+    /// other push expects to be preserved. In release builds `Load` wins:
+    /// stale content in a cleared region is less damaging than losing content
+    /// that may have been produced in earlier frames.
+    pub fn merge(self, other: LoadOp) -> LoadOp {
+        match (self, other) {
+            (LoadOp::DontCare, op) | (op, LoadOp::DontCare) => op,
+            (a, b) if a == b => a,
+            _ => {
+                debug_assert!(false, "Mixing LoadOp::Load and LoadOp::Clear in the same pass");
+                LoadOp::Load
+            }
+        }
+    }
+}
+
+/// Describes a render target that is not managed by the stack.
+#[derive(Copy, Clone, Debug)]
+pub struct ExternalTarget {
+    pub binding: BindingsId,
+    pub size: SurfaceIntSize,
+    pub config: RenderPassConfig,
+}
+
+/// Create a render pass that covers a target of the provided size.
+///
+/// The render task is replaced at each push, so it only needs the bounds
+/// that determine the size of the pass.
+fn begin_pass(size: SurfaceIntSize, config: RenderPassConfig) -> RenderPassBuilder {
+    let rect = SurfaceIntRect::from_size(size);
+    let target = RenderTask {
+        bounds: rect.to_f32(),
+        offset: SurfaceVector::zero(),
+        target_rect: rect,
+        gpu_address: RenderTaskAdress::NONE,
+    };
+    let mut pass = RenderPassBuilder::new();
+    pass.begin(&target, config);
+
+    pass
+}
+
+fn surface_kind(kind: TextureKind) -> SurfaceKind {
+    match (kind.is_alpha(), kind.is_hdr()) {
+        (false, false) => SurfaceKind::Color,
+        (true, false) => SurfaceKind::Alpha,
+        (false, true) => SurfaceKind::HdrColor,
+        (true, true) => SurfaceKind::HdrAlpha,
+    }
+}
+
+pub enum RenderStackError {
+    UnbalancedStack
+}
+
+pub struct StackLevel {
+    pass: RenderPassBuilder,
+    current_render_task: Option<RenderTask>,
+    allocator: Option<SimpleAtlasAllocator>,
+    /// The texture kind of pooled levels. `None` for external levels and the
+    /// dummy root level, which are excluded from the search for compatible
+    /// levels.
+    kind: Option<TextureKind>,
+    config: RenderPassConfig,
+    /// The size of the render target.
+    size: SurfaceIntSize,
+    binding: Option<BindingsId>,
+    /// Transient multisampled color attachment, if the config uses msaa.
+    msaa_binding: Option<BindingsId>,
+    /// Transient depth-stencil attachment, if the config uses depth or stencil.
+    depth_stencil_binding: Option<BindingsId>,
+    /// What happens to the existing content of the target at the start of
+    /// the pass.
+    load_op: LoadOp,
+    /// Index of the level that was current when this level was last pushed.
+    /// A level is always above its parent, so it can't be pushed again while
+    /// it is still on the active chain, and a single index is sufficient.
+    parent: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use core::gpu::*;
+
+    fn gpu_buffer() -> GpuBuffer {
+        let staging_buffers = Arc::new(Mutex::new(StagingBufferPool::new_cpu_only(16 * 1024)));
+        let buffer_resource = GpuBufferResources::new(&GpuBufferDescriptor::rgba32_float_texture("test"));
+        buffer_resource.begin_frame(staging_buffers)
+    }
+
+    fn params(kind: TextureKind, w: i32, h: i32) -> StackLevelParams {
+        StackLevelParams {
+            load_op: LoadOp::DontCare,
+            msaa: false,
+            depth: false,
+            stencil: false,
+            shared: true,
+            bounds: SurfaceIntRect {
+                min: SurfaceIntPoint::new(0, 0),
+                max: SurfaceIntPoint::new(w, h),
+            },
+            kind,
+        }
+    }
+
+    const COLOR: TextureKind = TextureKind::color_attachment();
+    const ALPHA: TextureKind = TextureKind::alpha_attachment();
+
+    fn root_binding() -> BindingsId {
+        BindingsId::new(BindingsNamespace::testing(1), 0)
+    }
+
+    fn root_target() -> ExternalTarget {
+        ExternalTarget {
+            binding: root_binding(),
+            size: SurfaceIntSize::new(800, 600),
+            config: RenderPassConfig {
+                msaa: true,
+                attachments: [SurfaceKind::Color, SurfaceKind::None, SurfaceKind::None],
+                ..RenderPassConfig::default()
+            },
+        }
+    }
+
+    /// Push an 800x600 external root target.
+    fn push_root(stack: &mut RenderStack, f32_buffer: &mut GpuBufferWriter) -> RenderTask {
+        let task = RenderTask::new(f32_buffer, SurfaceIntSize::new(800, 600), SurfaceIntVector::zero());
+        stack.push_into(&root_target(), task, LoadOp::Clear);
+        task
+    }
+
+    fn finish(stack: RenderStack) {
+        let mut resources = FrameResources::new(2);
+        let mut passes = Passes::new();
+        stack.finish(&mut passes, &mut resources);
+    }
+
+    #[test]
+    fn basic_stack() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        assert_eq!(stack.current_render_task(), None);
+
+        let root_task = push_root(&mut stack, &mut f32_buffer);
+        assert_eq!(stack.current_render_task(), Some(&root_task));
+
+        assert_eq!(stack.ctx().render_task, root_task.gpu_address);
+        assert_eq!(stack.ctx().config, root_target().config);
+
+        let t1_1 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(t1_1.bounds.size(), SurfaceSize::new(10.0, 10.0));
+        assert_eq!(stack.ctx().render_task, t1_1.gpu_address);
+        let config = stack.ctx().config;
+        assert_eq!(config.attachments[0], SurfaceKind::Color);
+        assert!(!config.msaa && !config.depth && !config.stencil);
+        assert_eq!(stack.current_render_task(), Some(&t1_1));
+
+        stack.pop().ok().unwrap();
+
+        let t1_2 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(t1_2.bounds.size(), SurfaceSize::new(10.0, 10.0));
+
+        let t2_1 = stack.push(&mut f32_buffer, &params(COLOR, 20, 10));
+        assert_eq!(t2_1.bounds.size(), SurfaceSize::new(20.0, 10.0));
+        assert_eq!(stack.current_render_task(), Some(&t2_1));
+
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), Some(&t1_2));
+        assert_eq!(stack.ctx().render_task, t1_2.gpu_address);
+
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), Some(&root_task));
+
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), None);
+
+        finish(stack);
+    }
+
+    #[test]
+    fn pop_after_skipping_levels() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        // Level 1.
+        let root_task = push_root(&mut stack, &mut f32_buffer);
+        // Levels 2 and 3.
+        let c1 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let c2 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(stack.current_render_task(), Some(&c2));
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), Some(&c1));
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), Some(&root_task));
+
+        // Levels 2 and 3 are color, so this skips them and creates level 4.
+        let a1 = stack.push(&mut f32_buffer, &params(ALPHA, 10, 10));
+        assert_eq!(stack.current_render_task(), Some(&a1));
+
+        // Popping must return to the root level, not to level 3.
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), Some(&root_task));
+
+        stack.pop().ok().unwrap();
+        assert_eq!(stack.current_render_task(), None);
+
+        finish(stack);
+    }
+
+    #[test]
+    fn shared_textures() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        // Level 1 renders into the root binding.
+        push_root(&mut stack, &mut f32_buffer);
+
+        // Three nested color levels: 2 and 4 can share a texture, 3 can't share
+        // with either of them.
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let b4 = stack.pop().ok().unwrap();
+        let b3 = stack.pop().ok().unwrap();
+        let b2 = stack.pop().ok().unwrap();
+        assert_ne!(b2, b3);
+        assert_ne!(b3, b4);
+        assert_eq!(b2, b4);
+        assert_ne!(b2, root_binding());
+
+        // Root -> alpha -> color skips the color levels 2 to 4 and creates alpha
+        // level 5 then color level 6. Level 6's parent is the alpha level, but its
+        // color neighbor is level 4: a color push from level 4 would land on
+        // level 6, so they can't share a texture.
+        stack.pop().ok().unwrap();
+        assert!(stack.pop().is_err());
+        push_root(&mut stack, &mut f32_buffer);
+        stack.push(&mut f32_buffer, &params(ALPHA, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let b_after_alpha = stack.pop().ok().unwrap();
+        assert_ne!(b_after_alpha, b4);
+
+        finish(stack);
+    }
+
+    #[test]
+    fn push_into_external_atlas() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        let cache_binding = BindingsId::new(BindingsNamespace::testing(1), 1);
+        let cache_target = ExternalTarget {
+            binding: cache_binding,
+            size: SurfaceIntSize::new(512, 256),
+            config: RenderPassConfig {
+                attachments: [SurfaceKind::Color, SurfaceKind::None, SurfaceKind::None],
+                ..RenderPassConfig::default()
+            },
+        };
+        // Owned by the caller so that the allocations can outlive the frame.
+        let cache_size = SurfaceIntSize::new(512, 256);
+        let mut cache_atlas = SimpleAtlasAllocator::new(cache_size.cast_unit());
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        let bounds = SurfaceIntRect {
+            min: SurfaceIntPoint::new(100, 100),
+            max: SurfaceIntPoint::new(150, 120),
+        };
+
+        let mut push_cached = |stack: &mut RenderStack, load_op: LoadOp| {
+            let alloc = cache_atlas.allocate(bounds.size().cast_unit()).unwrap();
+            let offset = alloc.min.cast_unit().to_f32().to_vector();
+            let task = RenderTask::new_sub_task(&mut f32_buffer, &bounds, offset, cache_size);
+            stack.push_into(&cache_target, task, load_op);
+            assert_eq!(stack.current_render_task(), Some(&task));
+            assert_eq!(stack.pop().ok().unwrap(), cache_binding);
+            task
+        };
+
+        // Both pushes reuse the same level and keep the caller's placement.
+        let c1 = push_cached(&mut stack, LoadOp::DontCare);
+        assert_eq!(stack.levels[2].load_op, LoadOp::DontCare);
+        let c2 = push_cached(&mut stack, LoadOp::Load);
+        assert_eq!(stack.levels[2].load_op, LoadOp::Load);
+        let _c3 = push_cached(&mut stack, LoadOp::DontCare);
+        assert_eq!(stack.levels[2].load_op, LoadOp::Load);
+        assert!(!c1.target_rect.intersects(&c2.target_rect));
+        assert_eq!(stack.levels.len(), 3);
+
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
+    fn merge_load_ops() {
+        use LoadOp::*;
+        assert_eq!(DontCare.merge(DontCare), DontCare);
+        assert_eq!(DontCare.merge(Load), Load);
+        assert_eq!(Load.merge(DontCare), Load);
+        assert_eq!(DontCare.merge(Clear), Clear);
+        assert_eq!(Clear.merge(DontCare), Clear);
+        assert_eq!(Clear.merge(Clear), Clear);
+        assert_eq!(Load.merge(Load), Load);
+    }
+
+    #[test]
+    #[should_panic]
+    #[cfg(debug_assertions)]
+    fn mixing_load_and_clear() {
+        LoadOp::Load.merge(LoadOp::Clear);
+    }
+
+    #[test]
+    fn pooled_load_ops() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        let with_load_op = |load_op| StackLevelParams { load_op, ..params(COLOR, 10, 10) };
+
+        // All pushes into level 2 are DontCare.
+        stack.push(&mut f32_buffer, &with_load_op(LoadOp::DontCare));
+        // Level 3 gets a Load followed by a DontCare.
+        stack.push(&mut f32_buffer, &with_load_op(LoadOp::Load));
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        stack.push(&mut f32_buffer, &with_load_op(LoadOp::DontCare));
+        stack.push(&mut f32_buffer, &with_load_op(LoadOp::DontCare));
+        // Level 4 gets a Clear.
+        stack.push(&mut f32_buffer, &with_load_op(LoadOp::Clear));
+
+        assert_eq!(stack.levels[2].load_op, LoadOp::DontCare);
+        assert_eq!(stack.levels[3].load_op, LoadOp::Clear);
+        assert_eq!(stack.levels[4].load_op, LoadOp::Clear);
+
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
+    fn transient_attachments() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        let msaa_depth = StackLevelParams { msaa: true, depth: true, ..params(COLOR, 10, 10) };
+
+        // Levels 2 and 3 use msaa and depth, level 4 doesn't.
+        stack.push(&mut f32_buffer, &msaa_depth);
+        stack.push(&mut f32_buffer, &msaa_depth);
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        assert_eq!(stack.levels.len(), 5);
+
+        let (l2, l3, l4) = (&stack.levels[2], &stack.levels[3], &stack.levels[4]);
+        assert_ne!(l2.binding, l3.binding);
+        assert!(l2.msaa_binding.is_some() && l2.depth_stencil_binding.is_some());
+        assert_eq!(l2.msaa_binding, l3.msaa_binding);
+        assert_eq!(l2.depth_stencil_binding, l3.depth_stencil_binding);
+        assert_ne!(l2.msaa_binding, l2.binding);
+        assert_eq!(l4.msaa_binding, None);
+        assert_eq!(l4.depth_stencil_binding, None);
+        assert!(stack.levels[1].msaa_binding.is_some());
+        assert_ne!(stack.levels[1].msaa_binding, l2.msaa_binding, "Different sizes");
+
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+
+    #[test]
+    fn shared_textures_across_configs() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        let plain = params(COLOR, 10, 10);
+        let msaa = StackLevelParams { msaa: true, ..params(COLOR, 10, 10) };
+
+        // Level 2: plain, level 3: msaa, level 4: plain, level 5: msaa.
+        stack.push(&mut f32_buffer, &plain);
+        stack.push(&mut f32_buffer, &msaa);
+        stack.push(&mut f32_buffer, &plain);
+        stack.push(&mut f32_buffer, &msaa);
+        let b5 = stack.pop().ok().unwrap();
+        let b4 = stack.pop().ok().unwrap();
+        let b3 = stack.pop().ok().unwrap();
+        let b2 = stack.pop().ok().unwrap();
+
+        // Level 3 can read level 4: a plain push from level 3 lands on it.
+        assert_ne!(b4, b3);
+        assert_ne!(b4, b2);
+        assert_ne!(b3, b2);
+        // Level 5 can only be read by levels 3 and 4.
+        assert_eq!(b5, b2);
+
+        stack.pop().ok().unwrap();
+        finish(stack);
+    }
+}

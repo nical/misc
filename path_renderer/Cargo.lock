@@ -2129,6 +2129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "render_stack"
+version = "0.1.0"
+dependencies = [
+ "core",
+ "guillotiere",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
