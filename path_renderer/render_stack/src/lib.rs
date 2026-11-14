@@ -72,97 +72,120 @@ impl RenderStack {
             attachments: [surface_kind(kind), SurfaceKind::None, SurfaceKind::None],
         };
 
-        // Look for the next compatible stack level.
+        // Try to allocate the task in the nearest compatible level. If its
+        // atlas is full, flush the levels above the current one and retry.
+        //
+        // The level we are pushing into is above `current`, so flushing
+        // everything above `current` also removes it. All flushed levels are
+        // complete and their passes have to run before the current level, so
+        // ending them early does not change the order of the passes.
+        let mut flushed = false;
+        loop {
+            let lvl = self.pooled_level(kind, config, params.bounds.size());
+            let level = &mut self.levels[lvl];
+            let allocator = level.allocator.as_mut().unwrap();
+            if let Some(alloc) = allocator.allocate(params.bounds.size().cast_unit()) {
+                let offset = alloc.min.cast_unit().to_f32().to_vector();
+                let task = RenderTask::new_sub_task(f32_buffer, &params.bounds, offset, level.size);
+                // Pooled resources have no content worth preserving, so a load
+                // is treated as a clear.
+                if params.load_op != LoadOp::DontCare {
+                    level.load_op = LoadOp::Clear;
+                }
+                self.push_impl(lvl, task);
+
+                return task;
+            }
+
+            // After a flush the next iteration creates a level with a fresh
+            // atlas that is guaranteed to fit the task, so a second failure
+            // means the task cannot be allocated at all.
+            assert!(
+                !flushed,
+                "Render task of size {:?} does not fit a fresh atlas",
+                params.bounds.size(),
+            );
+            flushed = true;
+            self.flush();
+        }
+    }
+
+    /// Find the nearest compatible pooled level above the current one,
+    /// creating it if there is none.
+    fn pooled_level(
+        &mut self,
+        kind: TextureKind,
+        config: RenderPassConfig,
+        bounds_size: SurfaceIntSize,
+    ) -> usize {
         let mut lvl = self.current + 1;
         while lvl < self.levels.len() {
             let level = &self.levels[lvl];
             if level.kind == Some(kind) && level.config == config {
-                break;
+                return lvl;
             }
 
             lvl += 1;
         }
 
-        // If we couldn't find a compatible level, add one.
-        if lvl >= self.levels.len() {
-            // TODO: Tune the resource size and round it up to a more
-            // allocation-friendly value.
-            let bounds_size = params.bounds.size();
-            let resource_size = SurfaceIntSize::new(
-                bounds_size.width.max(2048),
-                bounds_size.height.max(2048),
-            );
+        // TODO: Tune the resource size and round it up to a more
+        // allocation-friendly value.
+        let resource_size = SurfaceIntSize::new(
+            bounds_size.width.max(2048),
+            bounds_size.height.max(2048),
+        );
 
-            // A push lands on the nearest compatible level above the current
-            // one, so the new level can only be read by levels between it and
-            // the nearest compatible level below it (inclusive). If there is
-            // none, any level can read it. Passes run from the top level down,
-            // so the new level's texture only has to differ from the textures
-            // of these potential readers: other levels using the same texture
-            // are either done reading before it is written, or written after
-            // all of its readers have run.
-            let readers_start = self.levels.iter()
-                .rposition(|level| level.kind == Some(kind) && level.config == config)
-                .unwrap_or(0);
+        // A push lands on the nearest compatible level above the current
+        // one, so the new level can only be read by levels between it and
+        // the nearest compatible level below it (inclusive). If there is
+        // none, any level can read it. Passes run from the top level down,
+        // so the new level's texture only has to differ from the textures
+        // of these potential readers: other levels using the same texture
+        // are either done reading before it is written, or written after
+        // all of its readers have run.
+        let readers_start = self.levels.iter()
+            .rposition(|level| level.kind == Some(kind) && level.config == config)
+            .unwrap_or(0);
 
-            // Pick from an available resource, or create one.
-            let mut resource_index = None;
-            for (idx, resource) in self.resources.iter().enumerate() {
-                let binding = Some(BindingsId::new(
-                    self.bindings_namespace,
-                    idx as ResourceIndex,
-                ));
-                if let Some((resource_kind, size)) = resource.as_texture() {
-                    let forbidden = self.levels[readers_start..].iter()
-                        .any(|level| level.binding == binding);
-                    if !forbidden
-                        && resource_kind == kind
-                        && size.contains(params.bounds.size()) {
+        // Pick from an available resource, or create one.
+        let mut resource_index = None;
+        for (idx, resource) in self.resources.iter().enumerate() {
+            let binding = Some(BindingsId::new(
+                self.bindings_namespace,
+                idx as ResourceIndex,
+            ));
+            if let Some((resource_kind, size)) = resource.as_texture() {
+                let forbidden = self.levels[readers_start..].iter()
+                    .any(|level| level.binding == binding);
+                if !forbidden
+                    && resource_kind == kind
+                    && size.contains(bounds_size) {
 
-                        resource_index = Some(idx);
-                        break;
-                    }
+                    resource_index = Some(idx);
+                    break;
                 }
             }
-
-            let resource_index = resource_index.unwrap_or_else(|| {
-                let idx = self.resources.len();
-                self.resources.push(ResourceKey::texture(kind, resource_size));
-
-                idx
-            });
-
-            let binding = BindingsId::new(
-                self.bindings_namespace,
-                resource_index as ResourceIndex,
-            );
-
-            // TODO: Don't use default atlas configuration.
-            let allocator = SimpleAtlasAllocator::new(resource_size.cast_unit());
-
-            let level = self.new_level(resource_size, config, binding, Some((kind, allocator)));
-            self.levels.push(level);
         }
 
-        let level = &mut self.levels[lvl];
-        let allocator = level.allocator.as_mut().unwrap();
-        if let Some(alloc) = allocator.allocate(params.bounds.size().cast_unit()) {
-            let offset = alloc.min.cast_unit().to_f32().to_vector();
-            let task = RenderTask::new_sub_task(f32_buffer, &params.bounds, offset, level.size);
-            // Pooled resources have no content worth preserving, so a load is
-            // treated as a clear.
-            if params.load_op != LoadOp::DontCare {
-                level.load_op = LoadOp::Clear;
-            }
-            self.push_impl(lvl, task);
+        let resource_index = resource_index.unwrap_or_else(|| {
+            let idx = self.resources.len();
+            self.resources.push(ResourceKey::texture(kind, resource_size));
 
-            return task;
-        }
+            idx
+        });
 
-        self.current = lvl;
-        self.flush();
+        let binding = BindingsId::new(
+            self.bindings_namespace,
+            resource_index as ResourceIndex,
+        );
 
-        todo!()
+        // TODO: Don't use default atlas configuration.
+        let allocator = SimpleAtlasAllocator::new(resource_size.cast_unit());
+
+        let level = self.new_level(resource_size, config, binding, Some((kind, allocator)));
+        self.levels.push(level);
+
+        self.levels.len() - 1
     }
 
     /// Push a level that renders into an external target.
@@ -618,6 +641,70 @@ mod tests {
         let b_after_alpha = stack.pop().ok().unwrap();
         assert_ne!(b_after_alpha, b4);
 
+        finish(stack);
+    }
+
+    #[test]
+    fn flush_full_atlas() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        // The first 2000x2000 task almost fills the default 2048x2048 atlas.
+        let big = params(COLOR, 2000, 2000);
+        let t1 = stack.push(&mut f32_buffer, &big);
+        assert!(stack.built_render_passes.is_empty());
+        let num_resources = stack.resources.len();
+        let b1 = stack.pop().ok().unwrap();
+
+        // The second one does not fit. The level is flushed, its full atlas is
+        // discarded and a fresh one is created for the retry.
+        let t2 = stack.push(&mut f32_buffer, &big);
+        assert_eq!(stack.built_render_passes.len(), 1);
+        assert_eq!(stack.levels.len(), 3);
+        assert_eq!(stack.current, 2);
+        assert_eq!(t2.target_rect.min, SurfaceIntPoint::new(0, 0));
+        assert_ne!(t1.gpu_address, t2.gpu_address);
+        let b2 = stack.pop().ok().unwrap();
+
+        // The flushed resource is reused.
+        assert_eq!(b1, b2);
+        assert_eq!(stack.resources.len(), num_resources);
+
+        finish(stack);
+    }
+
+    #[test]
+    fn flush_keeps_current_level() {
+        let buffer = gpu_buffer();
+        let mut f32_buffer = buffer.write();
+        let mut stack = RenderStack::new(BindingsNamespace::testing(0));
+
+        push_root(&mut stack, &mut f32_buffer);
+
+        // Levels 2 and 3, both with a 2048x2048 atlas.
+        let mid = stack.push(&mut f32_buffer, &params(COLOR, 1000, 1000));
+        let big = params(COLOR, 2000, 2000);
+        stack.push(&mut f32_buffer, &big);
+        let num_resources = stack.resources.len();
+        let b3 = stack.pop().ok().unwrap();
+
+        // The second big task does not fit in level 3's atlas. Flushing must
+        // only remove levels above the current one, leaving level 2 intact.
+        let big2 = stack.push(&mut f32_buffer, &big);
+        assert_eq!(stack.current, 3);
+        assert_eq!(stack.levels.len(), 4);
+        assert_eq!(stack.built_render_passes.len(), 1);
+        assert_eq!(stack.current_render_task(), Some(&big2));
+        assert_eq!(stack.levels[2].current_render_task, Some(mid));
+        let b3_retry = stack.pop().ok().unwrap();
+        assert_eq!(b3, b3_retry);
+        assert_eq!(stack.resources.len(), num_resources);
+
+        stack.pop().ok().unwrap();
+        stack.pop().ok().unwrap();
         finish(stack);
     }
 
