@@ -52,10 +52,6 @@ impl RenderStack {
         f32_buffer: &mut GpuBufferWriter,
         params: &StackLevelParams,
     ) -> RenderTask {
-        if !params.shared {
-            todo!()
-        }
-
         // Intermediate targets are commonly sampled by a lower level, so
         // request texture binding support for all pooled resources.
         let kind = params.kind.with_binding();
@@ -364,7 +360,6 @@ impl RenderStack {
 pub struct StackLevelParams {
     pub bounds: SurfaceIntRect,
     pub kind: TextureKind,
-    pub shared: bool,
     /// What the pushed render task expects of the content of its allocation
     /// at the start of the pass.
     ///
@@ -491,7 +486,6 @@ mod tests {
             msaa: false,
             depth: false,
             stencil: false,
-            shared: true,
             bounds: SurfaceIntRect {
                 min: SurfaceIntPoint::new(0, 0),
                 max: SurfaceIntPoint::new(w, h),

@@ -905,7 +905,6 @@ impl App {
                 &StackLevelParams {
                     bounds: SurfaceIntRect::from_size(size),
                     kind: core::resources::TextureKind::color_attachment().with_copy_src(),
-                    shared: true,
                     load_op: root_load_op,
                     msaa,
                     depth,
@@ -1411,7 +1410,6 @@ fn paint_scene(
             &StackLevelParams {
                 bounds: task1_bounds,
                 kind: atlas_kind,
-                shared: true,
                 load_op: LoadOp::Clear,
                 msaa: false,
                 depth: false,
@@ -1459,7 +1457,6 @@ fn paint_scene(
             &StackLevelParams {
                 bounds,
                 kind: atlas_kind,
-                shared: true,
                 load_op: LoadOp::DontCare,
                 msaa: false,
                 depth: false,
