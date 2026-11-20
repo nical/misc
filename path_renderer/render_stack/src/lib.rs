@@ -33,19 +33,7 @@ impl RenderStack {
         let mut levels = Vec::with_capacity(8);
         // Push a dummy root level so that the current level
         // always points to a valid index.
-        levels.push(StackLevel {
-            allocator: None,
-            pass: PassBuilder::None,
-            current_render_task: None,
-            kind: None,
-            config: RenderPassConfig::default(),
-            size: SurfaceIntSize::zero(),
-            binding: None,
-            msaa_binding: None,
-            depth_stencil_binding: None,
-            load_op: LoadOp::DontCare,
-            parent: 0,
-        });
+        levels.push(StackLevel::Root);
 
         RenderStack {
             levels,
@@ -88,8 +76,11 @@ impl RenderStack {
         // ending them early does not change the order of the passes.
         let mut flushed = false;
         loop {
-            let lvl = self.pooled_level(kind, config, params.bounds.size());
-            let level = &mut self.levels[lvl];
+            let lvl = self.find_or_create_atlased_render_level(kind, config, params.bounds.size());
+            let level = match &mut self.levels[lvl] {
+                StackLevel::Render(level) => level,
+                _ => unreachable!(),
+            };
             let allocator = level.allocator.as_mut().unwrap();
             if let Some(alloc) = allocator.allocate(params.bounds.size().cast_unit()) {
                 let offset = alloc.min.cast_unit().to_f32().to_vector();
@@ -102,10 +93,6 @@ impl RenderStack {
                 self.push_impl(lvl, task);
 
                 return self.render_ctx().unwrap();
-                //return match &mut level.pass {
-                //    PassBuilder::Render(pass) => pass.ctx(),
-                //    _ => unreachable!(),
-                //};
             }
 
             // After a flush the next iteration creates a level with a fresh
@@ -123,7 +110,7 @@ impl RenderStack {
 
     /// Find the nearest compatible pooled level above the current one,
     /// creating it if there is none.
-    fn pooled_level(
+    fn find_or_create_atlased_render_level(
         &mut self,
         kind: TextureKind,
         config: RenderPassConfig,
@@ -131,9 +118,10 @@ impl RenderStack {
     ) -> usize {
         let mut lvl = self.current + 1;
         while lvl < self.levels.len() {
-            let level = &self.levels[lvl];
-            if level.kind == Some(kind) && level.config == config {
-                return lvl;
+            if let StackLevel::Render(level) = &self.levels[lvl] {
+                if level.kind == Some(kind) && level.config == config {
+                    return lvl;
+                }
             }
 
             lvl += 1;
@@ -156,8 +144,15 @@ impl RenderStack {
         // of these potential readers: other levels using the same texture
         // are either done reading before it is written, or written after
         // all of its readers have run.
-        let readers_start = self.levels.iter()
-            .rposition(|level| level.kind == Some(kind) && level.config == config)
+        //
+        // The loop above returned if a compatible level exists above the
+        // current one, so the nearest compatible level below the new one is
+        // at or below the current level.
+        let readers_start = self.levels[..=self.current].iter()
+            .rposition(|level| match level {
+                StackLevel::Render(level) => level.kind == Some(kind) && level.config == config,
+                _ => false,
+            })
             .unwrap_or(0);
 
         // Pick from an available resource, or create one. The atlas and the
@@ -165,13 +160,13 @@ impl RenderStack {
         // the configured size if a previous push needed more space.
         let mut resource = None;
         for (idx, key) in self.resources.iter().enumerate() {
-            let binding = Some(BindingsId::new(
+            let binding = BindingsId::new(
                 self.bindings_namespace,
                 idx as ResourceIndex,
-            ));
+            );
             if let Some((resource_kind, size)) = key.as_texture() {
                 let forbidden = self.levels[readers_start..].iter()
-                    .any(|level| level.binding == binding);
+                    .any(|level| level.render().map_or(false, |level| level.binding == binding));
                 if !forbidden
                     && resource_kind == kind
                     && size.contains(requested_size) {
@@ -199,7 +194,7 @@ impl RenderStack {
             &allocation.allocator_options(),
         );
 
-        let level = self.new_level(resource_size, config, binding, Some((kind, allocator)));
+        let level = self.new_render_level(resource_size, config, binding, Some((kind, allocator)));
         self.levels.push(level);
 
         self.levels.len() - 1
@@ -217,7 +212,8 @@ impl RenderStack {
     pub fn push_into(&mut self, target: &ExternalTarget, task: RenderTask, load_op: LoadOp) {
         let mut lvl = self.current + 1;
         while lvl < self.levels.len() {
-            if self.levels[lvl].binding == Some(target.binding) {
+            let binding = self.levels[lvl].render().map(|level| level.binding);
+            if binding == Some(target.binding) {
                 break;
             }
 
@@ -225,11 +221,11 @@ impl RenderStack {
         }
 
         if lvl >= self.levels.len() {
-            let level = self.new_level(target.size, target.config, target.binding, None);
+            let level = self.new_render_level(target.size, target.config, target.binding, None);
             self.levels.push(level);
         }
 
-        let level = &mut self.levels[lvl];
+        let level = self.levels[lvl].render_mut().unwrap();
         debug_assert_eq!(level.size, target.size);
         debug_assert_eq!(level.config, target.config);
         level.load_op = level.load_op.merge(load_op);
@@ -245,7 +241,7 @@ impl RenderStack {
     /// Create a level with its transient msaa and depth-stencil attachments.
     ///
     /// `pooled` holds the texture kind and atlas allocator of pooled levels.
-    fn new_level(
+    fn new_render_level(
         &mut self,
         size: SurfaceIntSize,
         config: RenderPassConfig,
@@ -278,19 +274,19 @@ impl RenderStack {
         let mut pass = RenderPassBuilder::new();
         pass.begin(&target, config);
 
-        StackLevel {
+        StackLevel::Render(RenderLevel {
             kind,
             allocator,
-            pass: PassBuilder::Render(pass),
-            current_render_task: None,
+            pass,
+            current_render_task: target,
             config,
             size,
-            binding: Some(binding),
+            binding,
             msaa_binding,
             depth_stencil_binding,
             load_op: LoadOp::DontCare,
             parent: 0,
-        }
+        })
     }
 
     /// Get or create a transient attachment.
@@ -321,12 +317,11 @@ impl RenderStack {
 
     fn push_impl(&mut self, lvl: usize, task: RenderTask) {
         debug_assert!(lvl > self.current);
-        let level = &mut self.levels[lvl];
-        level.parent = self.current;
-        if let PassBuilder::Render(pass) = &mut level.pass {
-            pass.set_render_task(&task);
-        }
-        level.current_render_task = Some(task);
+        let current = self.current;
+        let level = self.levels[lvl].render_mut().unwrap();
+        level.parent = current;
+        level.pass.set_render_task(&task);
+        level.current_render_task = task;
         self.current = lvl;
     }
 
@@ -335,27 +330,28 @@ impl RenderStack {
             return Err(RenderStackError::UnbalancedStack);
         }
 
-        let level = &self.levels[self.current];
-        match &level.pass {
-            PassBuilder::Compute(_) => {
-                return Err(RenderStackError::PopRenderInsteadOfCompute);
+        let level = match &self.levels[self.current] {
+            StackLevel::Render(level) => level,
+            StackLevel::Compute(_) => {
+                return Err(RenderStackError::PopComputeInsteadOfRender);
             }
-            _ => {}
-        }
+            StackLevel::Root => {
+                return Err(RenderStackError::UnbalancedStack);
+            }
+        };
 
         self.current = level.parent;
 
         Ok(TaskLocation {
-            gpu_address: level.current_render_task.unwrap().gpu_address,
-            binding: level.binding.unwrap(),
+            gpu_address: level.current_render_task.gpu_address,
+            binding: level.binding,
         })
     }
 
     pub fn push_compute(&mut self) -> ComputePassContext {
         let mut lvl = self.current + 1;
         while lvl < self.levels.len() {
-            let level = &self.levels[lvl];
-            if level.kind.is_none() {
+            if let StackLevel::Compute(_) = &self.levels[lvl] {
                 break;
             }
 
@@ -364,73 +360,62 @@ impl RenderStack {
 
         if lvl >= self.levels.len() {
             let mut pass = ComputePassBuilder::new();
-
             pass.begin();
-
-            self.levels.push(StackLevel {
-                kind: None,
-                allocator: None,
-                current_render_task: None,
-                config: RenderPassConfig::compute(),
-                size: SurfaceIntSize::zero(),
-                binding: None,
-                msaa_binding: None,
-                depth_stencil_binding: None,
-                load_op: LoadOp::DontCare,
+            self.levels.push(StackLevel::Compute(ComputeLevel {
+                pass,
                 parent: self.current,
-                pass: PassBuilder::Compute(pass)
-            });
+            }));
         }
 
-        let level = &mut self.levels[lvl];
-
-        level.parent = self.current;
+        let current = self.current;
         self.current = lvl;
-
-        match &mut level.pass {
-            PassBuilder::Compute(pass) => pass.ctx(),
+        match &mut self.levels[lvl] {
+            StackLevel::Compute(level) => {
+                level.parent = current;
+                level.pass.ctx()
+            }
             _ => unreachable!(),
         }
     }
 
     pub fn pop_compute(&mut self) -> Result<(), RenderStackError> {
-        let level = &self.levels[self.current];
-        match &level.pass {
-            PassBuilder::Render(_) => {
+        self.current = match &self.levels[self.current] {
+            StackLevel::Compute(level) => level.parent,
+            StackLevel::Render(_) => {
                 return Err(RenderStackError::PopRenderInsteadOfCompute);
             }
-            _ => {}
-        }
-
-        self.current = level.parent;
+            StackLevel::Root => {
+                return Err(RenderStackError::UnbalancedStack);
+            }
+        };
 
         Ok(())
     }
 
     pub fn ctx(&mut self) -> PassContext<'_> {
-        match &mut self.levels[self.current].pass {
-            PassBuilder::Render(pass) => PassContext::Render(pass.ctx()),
-            PassBuilder::Compute(pass) => PassContext::Compute(pass.ctx()),
-            PassBuilder::None => PassContext::None,
+        match &mut self.levels[self.current] {
+            StackLevel::Render(level) => PassContext::Render(level.pass.ctx()),
+            StackLevel::Compute(level) => PassContext::Compute(level.pass.ctx()),
+            StackLevel::Root => PassContext::None,
         }
     }
 
     pub fn render_ctx(&mut self) -> Option<RenderPassContext<'_>> {
-        match &mut self.levels[self.current].pass {
-            PassBuilder::Render(pass) => Some(pass.ctx()),
+        match &mut self.levels[self.current] {
+            StackLevel::Render(level) => Some(level.pass.ctx()),
             _ => None,
         }
     }
 
     pub fn compute_ctx(&mut self) -> Option<ComputePassContext<'_>> {
-        match &mut self.levels[self.current].pass {
-            PassBuilder::Compute(pass) => Some(pass.ctx()),
+        match &mut self.levels[self.current] {
+            StackLevel::Compute(level) => Some(level.pass.ctx()),
             _ => None,
         }
     }
 
     pub fn current_render_task(&self) -> Option<&RenderTask> {
-        self.levels[self.current].current_render_task.as_ref()
+        Some(&self.levels[self.current].render()?.current_render_task)
     }
 
     pub fn flush(&mut self) {
@@ -442,16 +427,19 @@ impl RenderStack {
 
     fn flush_into(&mut self, out_passes: &mut dyn FnMut(BuiltRenderPass)) {
         while self.levels.len() > self.current + 1 {
-            let level = self.levels.last_mut().unwrap();
-            let mut built_pass = match &mut level.pass {
-                PassBuilder::Render(pass) => pass.end(),
-                PassBuilder::Compute(pass) => pass.end(),
-                PassBuilder::None => BuiltRenderPass::empty(),
+            let mut level = match self.levels.pop().unwrap() {
+                StackLevel::Render(level) => level,
+                StackLevel::Compute(mut level) => {
+                    out_passes(level.pass.end());
+                    continue;
+                }
+                StackLevel::Root => unreachable!("The root level is never flushed"),
             };
+            let mut built_pass = level.pass.end();
 
             built_pass.set_color_attachments(&[
                 ColorAttachment {
-                    non_msaa: level.binding,
+                    non_msaa: Some(level.binding),
                     msaa: level.msaa_binding,
                     load: level.load_op == LoadOp::Load,
                     // With msaa, the operations apply to the multisampled
@@ -463,7 +451,6 @@ impl RenderStack {
             ]);
             built_pass.set_depth_stencil_attachment(level.depth_stencil_binding);
             out_passes(built_pass);
-            self.levels.pop();
         }
     }
 
@@ -622,24 +609,24 @@ pub enum RenderStackError {
     PopRenderInsteadOfCompute,
 }
 
-pub struct StackLevel {
-    pass: PassBuilder,
-    current_render_task: Option<RenderTask>,
+struct RenderLevel {
+    pass: RenderPassBuilder,
+    current_render_task: RenderTask,
     allocator: Option<SimpleAtlasAllocator>,
-    /// The texture kind of pooled levels. `None` for external levels and the
-    /// dummy root level, which are excluded from the search for compatible
+    /// The texture kind of pooled levels. `None` for external levels, which
+    /// are excluded from the search for compatible
     /// levels.
     kind: Option<TextureKind>,
     config: RenderPassConfig,
     /// The size of the render target.
     size: SurfaceIntSize,
-    binding: Option<BindingsId>,
+    binding: BindingsId,
     /// Transient multisampled color attachment, if the config uses msaa.
     msaa_binding: Option<BindingsId>,
     /// Transient depth-stencil attachment, if the config uses depth or stencil.
     depth_stencil_binding: Option<BindingsId>,
     /// What happens to the existing content of the target at the start of
-    /// the pass.pass
+    /// the pass.
     load_op: LoadOp,
     /// Index of the level that was current when this level was last pushed.
     /// A level is always above its parent, so it can't be pushed again while
@@ -647,10 +634,35 @@ pub struct StackLevel {
     parent: usize,
 }
 
-enum PassBuilder {
-    Render(RenderPassBuilder),
-    Compute(ComputePassBuilder),
-    None,
+struct ComputeLevel {
+    pass: ComputePassBuilder,
+    /// Index of the level that was current when this level was last pushed.
+    parent: usize,
+}
+
+/// A level of the render stack.
+enum StackLevel {
+    Render(RenderLevel),
+    Compute(ComputeLevel),
+    /// Dummy root level so that the current level always points to a valid
+    /// index.
+    Root,
+}
+
+impl StackLevel {
+    fn render(&self) -> Option<&RenderLevel> {
+        match self {
+            StackLevel::Render(level) => Some(level),
+            _ => None,
+        }
+    }
+
+    fn render_mut(&mut self) -> Option<&mut RenderLevel> {
+        match self {
+            StackLevel::Render(level) => Some(level),
+            _ => None,
+        }
+    }
 }
 
 pub enum PassContext<'l> {
@@ -938,7 +950,7 @@ mod tests {
         assert_eq!(stack.levels.len(), 4);
         assert_eq!(stack.built_render_passes.len(), 1);
         assert_eq!(stack.current_render_task(), Some(&big2));
-        assert_eq!(stack.levels[2].current_render_task, Some(mid));
+        assert_eq!(stack.levels[2].render().unwrap().current_render_task, mid);
         let b3_retry = stack.pop().unwrap().binding;
         assert_eq!(b3, b3_retry);
         assert_eq!(stack.resources.len(), num_resources);
@@ -1019,7 +1031,7 @@ mod tests {
         // resource, not the configured size.
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
         assert_eq!(pooled_texture_size(&stack, COLOR), SurfaceIntSize::new(300, 300));
-        assert_eq!(stack.levels[stack.current].size, SurfaceIntSize::new(300, 300));
+        assert_eq!(stack.levels[stack.current].render().unwrap().size, SurfaceIntSize::new(300, 300));
 
         stack.pop().ok().unwrap();
         finish(stack);
@@ -1077,11 +1089,11 @@ mod tests {
 
         // Both pushes reuse the same level and keep the caller's placement.
         let c1 = push_cached(&mut stack, LoadOp::DontCare);
-        assert_eq!(stack.levels[2].load_op, LoadOp::DontCare);
+        assert_eq!(stack.levels[2].render().unwrap().load_op, LoadOp::DontCare);
         let c2 = push_cached(&mut stack, LoadOp::Load);
-        assert_eq!(stack.levels[2].load_op, LoadOp::Load);
+        assert_eq!(stack.levels[2].render().unwrap().load_op, LoadOp::Load);
         let _c3 = push_cached(&mut stack, LoadOp::DontCare);
-        assert_eq!(stack.levels[2].load_op, LoadOp::Load);
+        assert_eq!(stack.levels[2].render().unwrap().load_op, LoadOp::Load);
         assert!(!c1.target_rect.intersects(&c2.target_rect));
         assert_eq!(stack.levels.len(), 3);
 
@@ -1129,9 +1141,9 @@ mod tests {
         // Level 4 gets a Clear.
         stack.push(&mut f32_buffer, &with_load_op(LoadOp::Clear));
 
-        assert_eq!(stack.levels[2].load_op, LoadOp::DontCare);
-        assert_eq!(stack.levels[3].load_op, LoadOp::Clear);
-        assert_eq!(stack.levels[4].load_op, LoadOp::Clear);
+        assert_eq!(stack.levels[2].render().unwrap().load_op, LoadOp::DontCare);
+        assert_eq!(stack.levels[3].render().unwrap().load_op, LoadOp::Clear);
+        assert_eq!(stack.levels[4].render().unwrap().load_op, LoadOp::Clear);
 
         stack.pop().ok().unwrap();
         stack.pop().ok().unwrap();
@@ -1156,16 +1168,17 @@ mod tests {
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
         assert_eq!(stack.levels.len(), 5);
 
-        let (l2, l3, l4) = (&stack.levels[2], &stack.levels[3], &stack.levels[4]);
+        let level = |i: usize| stack.levels[i].render().unwrap();
+        let (l2, l3, l4) = (level(2), level(3), level(4));
         assert_ne!(l2.binding, l3.binding);
         assert!(l2.msaa_binding.is_some() && l2.depth_stencil_binding.is_some());
         assert_eq!(l2.msaa_binding, l3.msaa_binding);
         assert_eq!(l2.depth_stencil_binding, l3.depth_stencil_binding);
-        assert_ne!(l2.msaa_binding, l2.binding);
+        assert_ne!(l2.msaa_binding, Some(l2.binding));
         assert_eq!(l4.msaa_binding, None);
         assert_eq!(l4.depth_stencil_binding, None);
-        assert!(stack.levels[1].msaa_binding.is_some());
-        assert_ne!(stack.levels[1].msaa_binding, l2.msaa_binding, "Different sizes");
+        assert!(stack.levels[1].render().unwrap().msaa_binding.is_some());
+        assert_ne!(stack.levels[1].render().unwrap().msaa_binding, l2.msaa_binding, "Different sizes");
 
         stack.pop().ok().unwrap();
         stack.pop().ok().unwrap();
