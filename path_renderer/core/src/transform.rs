@@ -71,7 +71,7 @@ impl TransformId {
 
     #[inline]
     pub fn from_index(idx: usize) -> Self {
-        debug_assert!(idx < std::u16::MAX as usize);
+        debug_assert!(idx < u16::MAX as usize);
         TransformId(idx as u16)
     }
 

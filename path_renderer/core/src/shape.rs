@@ -31,10 +31,9 @@ impl FilledPath {
     }
     pub fn aabb(&self) -> LocalRect {
         if self.inverted {
-            use std::f32::{MAX, MIN};
             return LocalRect {
-                min: point(MIN, MIN),
-                max: point(MAX, MAX),
+                min: point(f32::MIN, f32::MIN),
+                max: point(f32::MAX, f32::MAX),
             };
         }
 
@@ -77,10 +76,9 @@ impl Circle {
 
     pub fn aabb(&self) -> LocalRect {
         if self.inverted {
-            use std::f32::{MAX, MIN};
             return LocalRect {
-                min: point(MIN, MIN),
-                max: point(MAX, MAX),
+                min: point(f32::MIN, f32::MIN),
+                max: point(f32::MAX, f32::MAX),
             };
         }
         LocalRect {

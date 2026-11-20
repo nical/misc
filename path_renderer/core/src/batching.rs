@@ -456,7 +456,6 @@ impl Batcher {
     }
 
     pub fn new() -> Self {
-        use std::f32::{MAX, MIN};
         use crate::units::point;
         let max_rect = SurfaceIntRect {
             min: SurfaceIntPoint::new(i32::MIN, i32::MIN),
@@ -466,8 +465,8 @@ impl Batcher {
             ordered: OrderedBatcher::new(),
             order_independent: OrderIndependentBatcher::new(),
             view_port: Rect {
-                min: point(MIN, MIN),
-                max: point(MAX, MAX),
+                min: point(f32::MIN, f32::MIN),
+                max: point(f32::MAX, f32::MAX),
             },
             view: RenderTask {
                 bounds: max_rect.to_f32(),

@@ -123,10 +123,9 @@ impl TileRenderer {
                 .matrix()
                 .outer_transformed_box(&aabb)
         } else {
-            use std::f32::{MAX, MIN};
             SurfaceRect {
-                min: point(MIN, MIN),
-                max: point(MAX, MAX),
+                min: point(f32::MIN, f32::MIN),
+                max: point(f32::MAX, f32::MAX),
             }
         };
 

@@ -5,7 +5,6 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
     },
-    u32, u64,
 };
 
 use super::{StagingBufferId, StagingBufferPool, StagingOffset, UploadStats};
@@ -414,7 +413,7 @@ impl GpuStreamsResources {
         let mut op_idx = 0;
         let mut op_start = 0;
         let mut stream_size = 0;
-        let mut current_stream = std::u32::MAX;
+        let mut current_stream = u32::MAX;
         for op in &ops {
             let next_stream = (op.sort_key >> 48) as u32;
             if next_stream != current_stream && stream_size > 0 {

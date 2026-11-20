@@ -121,6 +121,7 @@ impl Transfer {
 struct PendingReadback {
     buffer: wgpu::Buffer,
     size: SurfaceIntSize,
+    #[allow(unused)]
     format: wgpu::TextureFormat,
     callback: Option<ImageReadbackCallback>,
 }

@@ -76,8 +76,8 @@ impl Builder {
             builder: BuilderInner::new(),
             flags: 0,
             aabb: LocalRect {
-                min: point(std::f32::MAX, std::f32::MAX),
-                max: point(std::f32::MIN, std::f32::MIN),
+                min: point(f32::MAX, f32::MAX),
+                max: point(f32::MIN, f32::MIN),
             },
             v0: vector(0.0, 0.0),
             prev: point(0.0, 0.0),

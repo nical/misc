@@ -3,7 +3,7 @@
 mod schedule;
 mod render_node;
 
-use std::{fmt, sync::{Arc, Mutex}, u16};
+use std::{fmt, sync::{Arc, Mutex}};
 use core::{BindingsNamespace, bitflags::bitflags};
 use core::smallvec::SmallVec;
 
@@ -34,7 +34,7 @@ impl NodeId {
     }
 
     pub fn from_index(idx: usize) -> Self {
-        debug_assert!(idx < std::u16::MAX as usize);
+        debug_assert!(idx < u16::MAX as usize);
         NodeId(idx as u16)
     }
 

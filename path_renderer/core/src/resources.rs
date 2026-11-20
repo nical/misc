@@ -2,7 +2,6 @@ use crate::SurfaceKind;
 use crate::gpu::{GpuBufferDescriptor, GpuBufferResources, GpuStreamsDescritptor, GpuStreamsResources, StagingBufferPoolRef};
 use crate::shading::Shaders;
 use crate::units::SurfaceIntSize;
-use std::u32;
 use std::fmt;
 use wgpu::util::DeviceExt;
 

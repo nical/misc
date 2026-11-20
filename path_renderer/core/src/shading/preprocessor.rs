@@ -178,7 +178,7 @@ impl Preprocessor {
         output: &mut String,
         loader: &dyn SourceLoader,
     ) -> Result<(), SourceError> {
-        self.parse_until_stack_depth(src, output, loader, std::i32::MIN)
+        self.parse_until_stack_depth(src, output, loader, i32::MIN)
     }
 
     fn parse_block(

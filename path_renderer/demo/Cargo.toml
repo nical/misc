@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 core = { path = "../core" }
 render_stack = { path = "../render_stack" }
-resource_cache = { path = "../resource_cache" }
+#resource_cache = { path = "../resource_cache" }
 
 tess = { path = "../renderers/tess" }
 tiling = { path = "../renderers/tiling" }

@@ -188,7 +188,7 @@ pub struct TilePosition(u32);
 impl TilePosition {
     const MASK: u32 = 0x3FF;
     pub const ZERO: Self = TilePosition(0);
-    pub const INVALID: Self = TilePosition(std::u32::MAX);
+    pub const INVALID: Self = TilePosition(u32::MAX);
 
     pub fn extended(x: u32, y: u32, extend: u32) -> Self {
         debug_assert!(x <= Self::MASK);
