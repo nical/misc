@@ -132,6 +132,19 @@ impl RenderPassConfig {
         }
     }
 
+    pub fn compute() -> Self {
+        RenderPassConfig {
+            msaa: false,
+            depth: false,
+            stencil: false,
+            attachments: [
+                SurfaceKind::None,
+                SurfaceKind::None,
+                SurfaceKind::None,
+            ],
+        }
+    }
+
     pub fn with_msaa(mut self, msaa: bool) -> Self {
         self.msaa = msaa;
         self
@@ -210,6 +223,7 @@ impl RenderPassBuilder {
             config: self.config,
             size: self.size,
             io: RenderPassIo::default(),
+            kind: PassKind::Render,
         }
     }
 }
@@ -247,11 +261,18 @@ pub struct ColorAttachment {
     pub clear: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PassKind {
+    Render,
+    Compute,
+}
+
 pub struct BuiltRenderPass {
-    batches: Vec<BatchId>,
-    config: RenderPassConfig,
-    size: SurfaceIntSize,
-    io: RenderPassIo,
+    pub(crate) batches: Vec<BatchId>,
+    pub(crate) config: RenderPassConfig,
+    pub(crate) size: SurfaceIntSize,
+    pub(crate) io: RenderPassIo,
+    pub(crate) kind: PassKind,
 }
 
 impl BuiltRenderPass {
@@ -261,6 +282,7 @@ impl BuiltRenderPass {
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),
             io: RenderPassIo::default(),
+            kind: PassKind::Render,
         }
     }
 
@@ -297,7 +319,7 @@ impl BuiltRenderPass {
 
         commands.end_render_pass();
 
-        commands.render_pass(ctx, renderers, self.size, &self.io, &self.config());
+        commands.render_pass(ctx, renderers, self.kind, self.size, &self.io, &self.config());
     }
 
     pub fn set_label(&mut self, label: &'static str) {
@@ -473,12 +495,20 @@ impl RenderCommands {
         &self,
         ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
+        kind: PassKind,
         size: SurfaceIntSize,
         io: &RenderPassIo,
         config: &RenderPassConfig,
     ) {
         for sub_pass in &self.sub_passes {
-            self.render_sub_pass(ctx, renderers, sub_pass, size, io, config);
+            match kind {
+                PassKind::Render => {
+                    self.render_sub_pass(ctx, renderers, sub_pass, size, io, config);
+                }
+                PassKind::Compute => {
+                    self.compute_sub_pass(ctx, renderers, sub_pass, io);
+                }
+            }
         }
     }
 
@@ -487,7 +517,7 @@ impl RenderCommands {
         _pre_pass: &RenderCommandId,
         _ctx: &mut PassEncoderContext,
     ) {
-        // TODO
+        todo!();
     }
 
     fn render_sub_pass(
@@ -705,6 +735,111 @@ impl RenderCommands {
         ctx.gpu_profiler.end_query(&mut wgpu_pass, profiler_query);
     }
 
+    fn compute_sub_pass(
+        &self,
+        ctx: &mut PassEncoderContext,
+        renderers: &[&mut dyn Renderer],
+        sub_pass: &SubPass,
+        io: &RenderPassIo,
+    ) {
+        for pre_pass in &self.pre_passes[sub_pass.pre_passes.clone()] {
+            self.render_pre_pass(pre_pass, ctx);
+        }
+
+        let pass_descriptor = wgpu::ComputePassDescriptor {
+            label: io.label,
+            timestamp_writes: None,
+        };
+
+        let mut wgpu_pass = ctx.encoder.begin_compute_pass(&pass_descriptor);
+
+        let profiler_query = ctx.gpu_profiler.begin_query("compute pass", &mut wgpu_pass);
+
+        let mut prev_renderer = None;
+        let mut start_idx = sub_pass.ordered.start;
+
+        for (idx, command) in self.order_independent[sub_pass.order_independent.clone()].iter().enumerate() {
+            if (Some(command.renderer) != prev_renderer) && prev_renderer.is_some() {
+                let commands = &self.order_independent[start_idx..idx];
+                let renderer_idx = prev_renderer.unwrap() as usize;
+
+                self.compute_commands(
+                    commands,
+                    renderer_idx,
+                    renderers,
+                    ctx.render_pipelines,
+                    ctx.resources,
+                    ctx.bindings,
+                    ctx.stats,
+                    ctx.gpu_profiler,
+                    &mut wgpu_pass,
+                );
+                start_idx = idx;
+            }
+
+            prev_renderer = Some(command.renderer);
+        }
+
+        if start_idx != sub_pass.order_independent.end {
+            let commands = &self.order_independent[start_idx..sub_pass.order_independent.end];
+            let renderer_idx = prev_renderer.unwrap() as usize;
+
+            self.compute_commands(
+                commands,
+                renderer_idx,
+                renderers,
+                ctx.render_pipelines,
+                ctx.resources,
+                ctx.bindings,
+                ctx.stats,
+                ctx.gpu_profiler,
+                &mut wgpu_pass,
+            );
+        }
+
+        let mut prev_renderer = None;
+        let mut start_idx = sub_pass.ordered.start;
+        for (idx, command) in self.ordered[sub_pass.ordered.clone()].iter().enumerate() {
+            if Some(command.renderer) != prev_renderer && prev_renderer.is_some() {
+                let commands = &self.ordered[start_idx..idx];
+                let renderer_idx = prev_renderer.unwrap() as usize;
+
+                self.compute_commands(
+                    commands,
+                    renderer_idx,
+                    renderers,
+                    ctx.render_pipelines,
+                    ctx.resources,
+                    ctx.bindings,
+                    ctx.stats,
+                    ctx.gpu_profiler,
+                    &mut wgpu_pass,
+                );
+                start_idx = idx;
+            }
+
+            prev_renderer = Some(command.renderer);
+        }
+
+        if start_idx != sub_pass.ordered.end {
+            let commands = &self.ordered[start_idx..sub_pass.ordered.end];
+            let renderer_idx = prev_renderer.unwrap() as usize;
+            self.compute_commands(
+                commands,
+                renderer_idx,
+                renderers,
+                ctx.render_pipelines,
+                ctx.resources,
+                ctx.bindings,
+                ctx.stats,
+                ctx.gpu_profiler,
+                &mut wgpu_pass,
+            );
+        }
+
+        ctx.gpu_profiler.end_query(&mut wgpu_pass, profiler_query);
+    }
+
     pub fn render_commands<'pass, 'resources: 'pass>(
         &self,
         commands: &[RenderCommandId],
@@ -724,6 +859,38 @@ impl RenderCommands {
         renderers[renderer_idx].render(
             commands,
             config,
+            RenderContext {
+                render_pipelines,
+                bindings,
+                resources,
+                stats,
+                gpu_profiler,
+            },
+            wgpu_pass
+        );
+
+        let time = crate::instance::ms(std::time::Instant::now() - start_time);
+        gpu_profiler.end_query(wgpu_pass, query);
+        stats.render_time += time;
+    }
+
+    pub fn compute_commands<'pass, 'resources: 'pass>(
+        &self,
+        commands: &[RenderCommandId],
+        renderer_idx: usize,
+        renderers: &[&mut dyn Renderer],
+        render_pipelines: &'resources RenderPipelines,
+        resources: &'resources crate::resources::GpuResources,
+        bindings: &'resources dyn BindingResolver,
+        stats: &mut [RendererStats],
+        gpu_profiler: &'resources GpuProfiler,
+        wgpu_pass: &mut wgpu::ComputePass<'pass>,
+    ) {
+        let query = gpu_profiler.begin_query(renderers[renderer_idx].name(), wgpu_pass);
+        let start_time = std::time::Instant::now();
+        let stats = &mut stats[renderer_idx];
+        renderers[renderer_idx].compute(
+            commands,
             RenderContext {
                 render_pipelines,
                 bindings,

@@ -1,3 +1,6 @@
+#![allow(mismatched_lifetime_syntaxes)]
+
+use core::compute_pass::{ComputePassBuilder, ComputePassContext};
 use core::instance::{FrameResources, Passes};
 use core::render_pass::{BuiltRenderPass, RenderPassBuilder, RenderPassContext, ColorAttachment};
 use core::{BindingsId, BindingsNamespace, RenderPassConfig, SurfaceKind, units::*};
@@ -32,7 +35,7 @@ impl RenderStack {
         // always points to a valid index.
         levels.push(StackLevel {
             allocator: None,
-            pass: RenderPassBuilder::new(),
+            pass: PassBuilder::None,
             current_render_task: None,
             kind: None,
             config: RenderPassConfig::default(),
@@ -59,7 +62,7 @@ impl RenderStack {
         &mut self,
         f32_buffer: &mut GpuBufferWriter,
         params: &StackLevelParams,
-    ) -> RenderTask {
+    ) -> RenderPassContext {
         // Intermediate targets are commonly sampled by a lower level, so
         // request texture binding support for all pooled resources.
         let kind = params.kind.with_binding();
@@ -98,7 +101,11 @@ impl RenderStack {
                 }
                 self.push_impl(lvl, task);
 
-                return task;
+                return self.render_ctx().unwrap();
+                //return match &mut level.pass {
+                //    PassBuilder::Render(pass) => pass.ctx(),
+                //    _ => unreachable!(),
+                //};
             }
 
             // After a flush the next iteration creates a level with a fresh
@@ -260,10 +267,21 @@ impl RenderStack {
         });
 
         let (kind, allocator) = pooled.unzip();
+
+        let rect = SurfaceIntRect::from_size(size);
+        let target = RenderTask {
+            bounds: rect.to_f32(),
+            offset: SurfaceVector::zero(),
+            target_rect: rect,
+            gpu_address: RenderTaskAdress::NONE,
+        };
+        let mut pass = RenderPassBuilder::new();
+        pass.begin(&target, config);
+
         StackLevel {
             kind,
             allocator,
-            pass: begin_pass(size, config),
+            pass: PassBuilder::Render(pass),
             current_render_task: None,
             config,
             size,
@@ -305,26 +323,110 @@ impl RenderStack {
         debug_assert!(lvl > self.current);
         let level = &mut self.levels[lvl];
         level.parent = self.current;
-        level.pass.set_render_task(&task);
+        if let PassBuilder::Render(pass) = &mut level.pass {
+            pass.set_render_task(&task);
+        }
         level.current_render_task = Some(task);
         self.current = lvl;
     }
 
-    pub fn pop(&mut self) -> Result<BindingsId, RenderStackError> {
+    pub fn pop(&mut self) -> Result<TaskLocation, RenderStackError> {
         if self.current < 1 {
             return Err(RenderStackError::UnbalancedStack);
         }
 
         let level = &self.levels[self.current];
+        match &level.pass {
+            PassBuilder::Compute(_) => {
+                return Err(RenderStackError::PopRenderInsteadOfCompute);
+            }
+            _ => {}
+        }
+
         self.current = level.parent;
 
-        Ok(level.binding.unwrap())
+        Ok(TaskLocation {
+            gpu_address: level.current_render_task.unwrap().gpu_address,
+            binding: level.binding.unwrap(),
+        })
     }
 
-    /// The context for drawing into the current level's render task.
-    pub fn ctx(&mut self) -> RenderPassContext<'_> {
-        debug_assert!(self.current > 0, "No level has been pushed");
-        self.levels[self.current].pass.ctx()
+    pub fn push_compute(&mut self) -> ComputePassContext {
+        let mut lvl = self.current + 1;
+        while lvl < self.levels.len() {
+            let level = &self.levels[lvl];
+            if level.kind.is_none() {
+                break;
+            }
+
+            lvl += 1;
+        }
+
+        if lvl >= self.levels.len() {
+            let mut pass = ComputePassBuilder::new();
+
+            pass.begin();
+
+            self.levels.push(StackLevel {
+                kind: None,
+                allocator: None,
+                current_render_task: None,
+                config: RenderPassConfig::compute(),
+                size: SurfaceIntSize::zero(),
+                binding: None,
+                msaa_binding: None,
+                depth_stencil_binding: None,
+                load_op: LoadOp::DontCare,
+                parent: self.current,
+                pass: PassBuilder::Compute(pass)
+            });
+        }
+
+        let level = &mut self.levels[lvl];
+
+        level.parent = self.current;
+        self.current = lvl;
+
+        match &mut level.pass {
+            PassBuilder::Compute(pass) => pass.ctx(),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn pop_compute(&mut self) -> Result<(), RenderStackError> {
+        let level = &self.levels[self.current];
+        match &level.pass {
+            PassBuilder::Render(_) => {
+                return Err(RenderStackError::PopRenderInsteadOfCompute);
+            }
+            _ => {}
+        }
+
+        self.current = level.parent;
+
+        Ok(())
+    }
+
+    pub fn ctx(&mut self) -> PassContext<'_> {
+        match &mut self.levels[self.current].pass {
+            PassBuilder::Render(pass) => PassContext::Render(pass.ctx()),
+            PassBuilder::Compute(pass) => PassContext::Compute(pass.ctx()),
+            PassBuilder::None => PassContext::None,
+        }
+    }
+
+    pub fn render_ctx(&mut self) -> Option<RenderPassContext<'_>> {
+        match &mut self.levels[self.current].pass {
+            PassBuilder::Render(pass) => Some(pass.ctx()),
+            _ => None,
+        }
+    }
+
+    pub fn compute_ctx(&mut self) -> Option<ComputePassContext<'_>> {
+        match &mut self.levels[self.current].pass {
+            PassBuilder::Compute(pass) => Some(pass.ctx()),
+            _ => None,
+        }
     }
 
     pub fn current_render_task(&self) -> Option<&RenderTask> {
@@ -341,7 +443,12 @@ impl RenderStack {
     fn flush_into(&mut self, out_passes: &mut dyn FnMut(BuiltRenderPass)) {
         while self.levels.len() > self.current + 1 {
             let level = self.levels.last_mut().unwrap();
-            let mut built_pass = level.pass.end();
+            let mut built_pass = match &mut level.pass {
+                PassBuilder::Render(pass) => pass.end(),
+                PassBuilder::Compute(pass) => pass.end(),
+                PassBuilder::None => BuiltRenderPass::empty(),
+            };
+
             built_pass.set_color_attachments(&[
                 ColorAttachment {
                     non_msaa: level.binding,
@@ -379,6 +486,11 @@ impl RenderStack {
         }
         resources.set_resource_table(self.bindings_namespace, resource_table);
     }
+}
+
+pub struct TaskLocation {
+    pub binding: BindingsId,
+    pub gpu_address: RenderTaskAdress,
 }
 
 pub struct StackLevelParams {
@@ -478,24 +590,6 @@ pub struct ExternalTarget {
     pub config: RenderPassConfig,
 }
 
-/// Create a render pass that covers a target of the provided size.
-///
-/// The render task is replaced at each push, so it only needs the bounds
-/// that determine the size of the pass.
-fn begin_pass(size: SurfaceIntSize, config: RenderPassConfig) -> RenderPassBuilder {
-    let rect = SurfaceIntRect::from_size(size);
-    let target = RenderTask {
-        bounds: rect.to_f32(),
-        offset: SurfaceVector::zero(),
-        target_rect: rect,
-        gpu_address: RenderTaskAdress::NONE,
-    };
-    let mut pass = RenderPassBuilder::new();
-    pass.begin(&target, config);
-
-    pass
-}
-
 fn surface_kind(kind: TextureKind) -> SurfaceKind {
     match (kind.is_alpha(), kind.is_hdr()) {
         (false, false) => SurfaceKind::Color,
@@ -523,11 +617,13 @@ fn aligned_dimension(value: i32, alignment: i32) -> i32 {
 
 #[derive(Debug)]
 pub enum RenderStackError {
-    UnbalancedStack
+    UnbalancedStack,
+    PopComputeInsteadOfRender,
+    PopRenderInsteadOfCompute,
 }
 
 pub struct StackLevel {
-    pass: RenderPassBuilder,
+    pass: PassBuilder,
     current_render_task: Option<RenderTask>,
     allocator: Option<SimpleAtlasAllocator>,
     /// The texture kind of pooled levels. `None` for external levels and the
@@ -543,12 +639,61 @@ pub struct StackLevel {
     /// Transient depth-stencil attachment, if the config uses depth or stencil.
     depth_stencil_binding: Option<BindingsId>,
     /// What happens to the existing content of the target at the start of
-    /// the pass.
+    /// the pass.pass
     load_op: LoadOp,
     /// Index of the level that was current when this level was last pushed.
     /// A level is always above its parent, so it can't be pushed again while
     /// it is still on the active chain, and a single index is sufficient.
     parent: usize,
+}
+
+enum PassBuilder {
+    Render(RenderPassBuilder),
+    Compute(ComputePassBuilder),
+    None,
+}
+
+pub enum PassContext<'l> {
+    Render(RenderPassContext<'l>),
+    Compute(ComputePassContext<'l>),
+    None,
+}
+
+impl<'l> PassContext<'l> {
+    pub fn render(self) -> Option<RenderPassContext<'l>> {
+        match self {
+            PassContext::Render(pass) => Some(pass),
+            _ => None,
+        }
+    }
+
+    pub fn compute(self) -> Option<ComputePassContext<'l>> {
+        match self {
+            PassContext::Compute(pass) => Some(pass),
+            _ => None,
+        }
+    }
+
+    pub fn is_render(&self) -> bool {
+        match self {
+            PassContext::Render(..) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_compute(&self) -> bool {
+        match self {
+            PassContext::Compute(..) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        match self {
+            PassContext::None => true,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -628,29 +773,32 @@ mod tests {
         let root_task = push_root(&mut stack, &mut f32_buffer);
         assert_eq!(stack.current_render_task(), Some(&root_task));
 
-        assert_eq!(stack.ctx().render_task, root_task.gpu_address);
-        assert_eq!(stack.ctx().config, root_target().config);
+        assert_eq!(stack.render_ctx().unwrap().render_task, root_task.gpu_address);
+        assert_eq!(stack.render_ctx().unwrap().config, root_target().config);
 
-        let t1_1 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let t1_1 = *stack.current_render_task().unwrap();
         assert_eq!(t1_1.bounds.size(), SurfaceSize::new(10.0, 10.0));
-        assert_eq!(stack.ctx().render_task, t1_1.gpu_address);
-        let config = stack.ctx().config;
+        assert_eq!(stack.render_ctx().unwrap().render_task, t1_1.gpu_address);
+        let config = stack.render_ctx().unwrap().config;
         assert_eq!(config.attachments[0], SurfaceKind::Color);
         assert!(!config.msaa && !config.depth && !config.stencil);
         assert_eq!(stack.current_render_task(), Some(&t1_1));
 
         stack.pop().ok().unwrap();
 
-        let t1_2 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let t1_2 = *stack.current_render_task().unwrap();
         assert_eq!(t1_2.bounds.size(), SurfaceSize::new(10.0, 10.0));
 
-        let t2_1 = stack.push(&mut f32_buffer, &params(COLOR, 20, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 20, 10));
+        let t2_1 = *stack.current_render_task().unwrap();
         assert_eq!(t2_1.bounds.size(), SurfaceSize::new(20.0, 10.0));
         assert_eq!(stack.current_render_task(), Some(&t2_1));
 
         stack.pop().ok().unwrap();
         assert_eq!(stack.current_render_task(), Some(&t1_2));
-        assert_eq!(stack.ctx().render_task, t1_2.gpu_address);
+        assert_eq!(stack.render_ctx().unwrap().render_task, t1_2.gpu_address);
 
         stack.pop().ok().unwrap();
         assert_eq!(stack.current_render_task(), Some(&root_task));
@@ -670,8 +818,10 @@ mod tests {
         // Level 1.
         let root_task = push_root(&mut stack, &mut f32_buffer);
         // Levels 2 and 3.
-        let c1 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
-        let c2 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let c1 = *stack.current_render_task().unwrap();
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let c2 = *stack.current_render_task().unwrap();
         assert_eq!(stack.current_render_task(), Some(&c2));
         stack.pop().ok().unwrap();
         assert_eq!(stack.current_render_task(), Some(&c1));
@@ -679,7 +829,8 @@ mod tests {
         assert_eq!(stack.current_render_task(), Some(&root_task));
 
         // Levels 2 and 3 are color, so this skips them and creates level 4.
-        let a1 = stack.push(&mut f32_buffer, &params(ALPHA, 10, 10));
+        stack.push(&mut f32_buffer, &params(ALPHA, 10, 10));
+        let a1 = *stack.current_render_task().unwrap();
         assert_eq!(stack.current_render_task(), Some(&a1));
 
         // Popping must return to the root level, not to level 3.
@@ -706,9 +857,9 @@ mod tests {
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
-        let b4 = stack.pop().ok().unwrap();
-        let b3 = stack.pop().ok().unwrap();
-        let b2 = stack.pop().ok().unwrap();
+        let b4 = stack.pop().unwrap().binding;
+        let b3 = stack.pop().unwrap().binding;
+        let b2 = stack.pop().unwrap().binding;
         assert_ne!(b2, b3);
         assert_ne!(b3, b4);
         assert_eq!(b2, b4);
@@ -723,7 +874,7 @@ mod tests {
         push_root(&mut stack, &mut f32_buffer);
         stack.push(&mut f32_buffer, &params(ALPHA, 10, 10));
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
-        let b_after_alpha = stack.pop().ok().unwrap();
+        let b_after_alpha = stack.pop().unwrap().binding;
         assert_ne!(b_after_alpha, b4);
 
         finish(stack);
@@ -739,20 +890,22 @@ mod tests {
 
         // The first 2000x2000 task almost fills the default 2048x2048 atlas.
         let big = params(COLOR, 2000, 2000);
-        let t1 = stack.push(&mut f32_buffer, &big);
+        stack.push(&mut f32_buffer, &big);
+        let t1 = *stack.current_render_task().unwrap();
         assert!(stack.built_render_passes.is_empty());
         let num_resources = stack.resources.len();
-        let b1 = stack.pop().ok().unwrap();
+        let b1 = stack.pop().unwrap().binding;
 
         // The second one does not fit. The level is flushed, its full atlas is
         // discarded and a fresh one is created for the retry.
-        let t2 = stack.push(&mut f32_buffer, &big);
+        stack.push(&mut f32_buffer, &big);
+        let t2 = *stack.current_render_task().unwrap();
         assert_eq!(stack.built_render_passes.len(), 1);
         assert_eq!(stack.levels.len(), 3);
         assert_eq!(stack.current, 2);
         assert_eq!(t2.target_rect.min, SurfaceIntPoint::new(0, 0));
         assert_ne!(t1.gpu_address, t2.gpu_address);
-        let b2 = stack.pop().ok().unwrap();
+        let b2 = stack.pop().unwrap().binding;
 
         // The flushed resource is reused.
         assert_eq!(b1, b2);
@@ -770,21 +923,23 @@ mod tests {
         push_root(&mut stack, &mut f32_buffer);
 
         // Levels 2 and 3, both with a 2048x2048 atlas.
-        let mid = stack.push(&mut f32_buffer, &params(COLOR, 1000, 1000));
+        stack.push(&mut f32_buffer, &params(COLOR, 1000, 1000));
+        let mid = *stack.current_render_task().unwrap();
         let big = params(COLOR, 2000, 2000);
         stack.push(&mut f32_buffer, &big);
         let num_resources = stack.resources.len();
-        let b3 = stack.pop().ok().unwrap();
+        let b3 = stack.pop().unwrap().binding;
 
         // The second big task does not fit in level 3's atlas. Flushing must
         // only remove levels above the current one, leaving level 2 intact.
-        let big2 = stack.push(&mut f32_buffer, &big);
+        stack.push(&mut f32_buffer, &big);
+        let big2 = *stack.current_render_task().unwrap();
         assert_eq!(stack.current, 3);
         assert_eq!(stack.levels.len(), 4);
         assert_eq!(stack.built_render_passes.len(), 1);
         assert_eq!(stack.current_render_task(), Some(&big2));
         assert_eq!(stack.levels[2].current_render_task, Some(mid));
-        let b3_retry = stack.pop().ok().unwrap();
+        let b3_retry = stack.pop().unwrap().binding;
         assert_eq!(b3, b3_retry);
         assert_eq!(stack.resources.len(), num_resources);
 
@@ -808,12 +963,14 @@ mod tests {
 
         push_root(&mut stack, &mut f32_buffer);
 
-        let t1 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let t1 = *stack.current_render_task().unwrap();
         assert_eq!(t1.target_rect.min, SurfaceIntPoint::new(0, 0));
         stack.pop().ok().unwrap();
 
         // The 16x16 alignment is applied to the allocated rectangles.
-        let t2 = stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
+        let t2 = *stack.current_render_task().unwrap();
         assert_eq!(t2.target_rect.min.x % 16, 0);
         assert_eq!(t2.target_rect.min.y % 16, 0);
         assert_ne!(t2.target_rect.min, SurfaceIntPoint::new(0, 0));
@@ -914,7 +1071,7 @@ mod tests {
             let task = RenderTask::new_sub_task(&mut f32_buffer, &bounds, offset, cache_size);
             stack.push_into(&cache_target, task, load_op);
             assert_eq!(stack.current_render_task(), Some(&task));
-            assert_eq!(stack.pop().ok().unwrap(), cache_binding);
+            assert_eq!(stack.pop().unwrap().binding, cache_binding);
             task
         };
 
@@ -1033,10 +1190,10 @@ mod tests {
         stack.push(&mut f32_buffer, &msaa);
         stack.push(&mut f32_buffer, &plain);
         stack.push(&mut f32_buffer, &msaa);
-        let b5 = stack.pop().ok().unwrap();
-        let b4 = stack.pop().ok().unwrap();
-        let b3 = stack.pop().ok().unwrap();
-        let b2 = stack.pop().ok().unwrap();
+        let b5 = stack.pop().unwrap().binding;
+        let b4 = stack.pop().unwrap().binding;
+        let b3 = stack.pop().unwrap().binding;
+        let b2 = stack.pop().unwrap().binding;
 
         // Level 3 can read level 4: a plain push from level 3 lands on it.
         assert_ne!(b4, b3);

@@ -5,6 +5,7 @@ pub extern crate lyon;
 pub use lyon::geom::euclid;
 
 pub mod render_pass;
+pub mod compute_pass;
 pub mod gpu;
 pub mod batching;
 pub mod cache;
@@ -392,9 +393,20 @@ pub trait Renderer {
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
         &self,
-        batches: &[RenderCommandId],
-        pass_info: &render_pass::RenderPassConfig,
-        ctx: RenderContext<'resources, 'tmp>,
-        render_pass: &mut wgpu::RenderPass<'pass>,
-    );
+        _batches: &[RenderCommandId],
+        _pass_info: &render_pass::RenderPassConfig,
+        _ctx: RenderContext<'resources, 'tmp>,
+        _render_pass: &mut wgpu::RenderPass<'pass>,
+    ) {
+        panic!("Unexpected render commands in {:?}", self.name());
+    }
+
+    fn compute<'pass, 'resources: 'pass, 'tmp>(
+        &self,
+        _batches: &[RenderCommandId],
+        _ctx: RenderContext<'resources, 'tmp>,
+        _compute_pass: &mut wgpu::ComputePass<'pass>,
+    ) {
+        panic!("Unexpected compute commands in {:?}", self.name());
+    }
 }

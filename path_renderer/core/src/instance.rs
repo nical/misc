@@ -340,7 +340,7 @@ impl Instance {
                             if let Some(time) = &query.time {
                                 let t = (time.end - time.start) * 1000.0;
                                 println!("{}: {:.4}ms", query.label, t);
-                                if query.label.as_str() == "render pass" {
+                                if matches!(query.label.as_str(), "render pass" | "compute pass") {
                                     sum += t;
                                 }
                             } else {

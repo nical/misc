@@ -2,6 +2,7 @@ use bitflags::bitflags;
 use std::collections::VecDeque;
 
 use crate::render_pass::RenderPassContext;
+use crate::compute_pass::ComputePassContext;
 use crate::render_task::{RenderTaskAdress, RenderTask};
 use crate::units::{SurfaceIntPoint, SurfaceIntRect, SurfaceVector};
 use crate::worker::SendPtr;
@@ -566,6 +567,26 @@ impl<T, I> BatchList<T, I> {
         then(BatchRef { inner: b }, &ctx.batcher.view);
     }
 
+    pub fn add_compute(
+        &mut self,
+        ctx: &mut ComputePassContext,
+        batch_key: &BatchKey,
+        or_add: &mut impl FnMut() -> I,
+        then: &mut impl FnMut(BatchRef<T, I>),
+    ) {
+        let new_batch_index = self.batches.len() as u32;
+        let batch_index =
+            ctx.batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key);
+
+        if batch_index == new_batch_index {
+            self.batches.push((Vec::with_capacity(32), RenderPassConfig::compute(), or_add()));
+        }
+
+        let b = &mut self.batches[batch_index as usize];
+
+        then(BatchRef { inner: b });
+    }
+
     pub fn get(&self, index: BatchIndex) -> (&[T], &RenderPassConfig, &I) {
         let b = &self.batches[index as usize];
         (&b.0, &b.1, &b.2)
@@ -633,6 +654,87 @@ impl<T, I> BatchList<T, I> {
             batches: std::mem::take(&mut self.batches),
             renderer: self.renderer,
         }
+    }
+}
+
+struct ComputeBatch {
+    renderer: RendererId,
+    index: BatchIndex,
+    key: BatchKey,
+}
+
+pub struct ComputeBatcher {
+    lookback: VecDeque<ComputeBatch>,
+    batches: Vec<BatchId>,
+    pass_idx: SurfaceIndex,
+}
+
+impl ComputeBatcher {
+    pub fn new() -> Self {
+        ComputeBatcher {
+            lookback: VecDeque::with_capacity(64),
+            batches: Vec::new(),
+            pass_idx: 0,
+        }
+    }
+
+    fn find_compatible_batch(
+        &mut self,
+        renderer: RendererId,
+        key: &BatchKey,
+    ) -> Option<BatchIndex> {
+        for batch in self.lookback.iter().rev() {
+            if batch.renderer == renderer && *key == batch.key {
+                return Some(batch.index)
+            }
+        }
+
+        None
+    }
+
+    pub fn find_or_add_batch(
+        &mut self,
+        renderer: RendererId,
+        or_add_index: BatchIndex,
+        key: &BatchKey,
+    ) -> BatchIndex {
+        if let Some(index) = self.find_compatible_batch(renderer, key) {
+            return index;
+        }
+
+        self.add_batch(renderer, or_add_index, key);
+
+        or_add_index
+    }
+
+    fn add_batch(
+        &mut self,
+        renderer: RendererId,
+        index: BatchIndex,
+        key: &BatchKey,
+    ) {
+        if self.lookback.capacity() == self.lookback.len() {
+            self.lookback.pop_front();
+        }
+
+        self.lookback.push_back(ComputeBatch {
+            renderer,
+            index,
+            key: *key,
+        });
+
+        self.batches.push(BatchId {
+            renderer,
+            index,
+            surface: self.pass_idx,
+            order_independent: false,
+            scissor: None,
+        });
+    }
+
+    pub fn finish(&mut self, batches: &mut Vec<BatchId>) {
+        batches.extend_from_slice(&self.batches);
+        self.batches.clear();
     }
 }
 

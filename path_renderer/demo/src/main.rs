@@ -909,7 +909,8 @@ impl App {
                     depth,
                     stencil,
                 },
-            )
+            );
+            *stack.current_render_task().unwrap()
         } else {
             let target = ExternalTarget {
                 binding: BindingsId::external(0),
@@ -947,7 +948,7 @@ impl App {
             transform,
         );
 
-        let root_binding = stack.pop().unwrap();
+        let root_binding = stack.pop().unwrap().binding;
         let readback_binding = render_to_png.then_some((root_binding, root_task.target_rect));
 
         let frame_build_start = Instant::now();
@@ -1174,9 +1175,10 @@ fn paint_scene(
             .transformed(&frame.transforms.identity().matrix().to_untyped()),
         );
 
+        let mut ctx = stack.render_ctx().unwrap();
         renderers
             .tiling
-            .fill_surface(&mut stack.ctx(), &frame.transforms.identity(), gradient);
+            .fill_surface(&mut ctx, &frame.transforms.identity(), gradient);
     }
 
     // Doing a minimal amount of work to de-duplicate patterns avoids
@@ -1184,7 +1186,7 @@ fn paint_scene(
     let mut color_cache: Cache<Color, BuiltPattern, 4> = Cache::new();
     let mut stroker = stroke::Stroker::new();
 
-    let mut ctx = stack.ctx();
+    let mut ctx = stack.render_ctx().unwrap();
 
     let transform = frame.transforms.get(view_transform);
     for (path, fill, stroke) in paths {
@@ -1404,7 +1406,8 @@ fn paint_scene(
             SurfaceIntPoint::new(-10, 0),
             SurfaceIntSize::new(150, 200),
         );
-        let atlas_task1 = stack.push(
+
+        let mut task_ctx1 = stack.push(
             &mut f32_buffer,
             &StackLevelParams {
                 bounds: task1_bounds,
@@ -1415,7 +1418,6 @@ fn paint_scene(
                 stencil: false,
             },
         );
-        let task_id1 = atlas_task1.gpu_address;
 
         let rotated = frame
             .transforms
@@ -1432,26 +1434,45 @@ fn paint_scene(
             40.0,
             50.0,
         );
-        {
-            let mut task_ctx1 = stack.ctx();
-            ninepatch.for_each_segment(&mut |rect, side| {
-                renderers.rectangles.fill_transformed_rect(
-                    &mut task_ctx1,
-                    r,
-                    &rect.inflate(-1.0, -1.0),
-                    side,
-                    gradient,
-                    &mut f32_buffer,
-                );
-            });
-        }
-        let atlas_binding = stack.pop().unwrap();
+
+        ninepatch.for_each_segment(&mut |rect, side| {
+            renderers.rectangles.fill_transformed_rect(
+                &mut task_ctx1,
+                r,
+                &rect.inflate(-1.0, -1.0),
+                side,
+                gradient,
+                &mut f32_buffer,
+            );
+        });
+        let atlas_loc1 = stack.pop().unwrap();
 
         let bounds = SurfaceIntRect::from_origin_and_size(
             SurfaceIntPoint::new(300, 0),
             SurfaceIntSize::new(100, 100),
         );
-        let atlas_task2 = stack.push(
+
+        let task1_dst_rect =
+            SurfaceRect::from_origin_and_size(point(50.0, 900.0), task1_bounds.size().to_f32());
+        let img_src = patterns.textures.sample_rect(
+            &mut f32_buffer,
+            atlas_loc1.binding,
+            atlas_loc1.gpu_address,
+            &task1_dst_rect.cast_unit(),
+            0.7,
+            false,
+        );
+
+        let mut ctx = stack.render_ctx().unwrap();
+
+        renderers.rectangles.fill_rect(
+            &mut ctx,
+            &task1_dst_rect,
+            Sides::ALL,
+            img_src,
+        );
+
+        let mut task_ctx2 = stack.push(
             &mut f32_buffer,
             &StackLevelParams {
                 bounds,
@@ -1462,36 +1483,20 @@ fn paint_scene(
                 stencil: false,
             },
         );
-        let task_id2 = atlas_task2.gpu_address;
 
-        {
-            let mut task_ctx2 = stack.ctx();
-            renderers.rectangles.fill_rect(
-                &mut task_ctx2,
-                &SurfaceRect {
-                    min: point(-10.0, -10.0),
-                    max: point(500.0, 500.0),
-                },
-                Sides::LEFT | Sides::RIGHT | Sides::ALL,
-                gradient,
-            );
-        }
-        let atlas_binding2 = stack.pop().unwrap();
-        debug_assert_eq!(atlas_binding, atlas_binding2);
-
-        let task1_dst_rect =
-            SurfaceRect::from_origin_and_size(point(50.0, 900.0), task1_bounds.size().to_f32());
-        let img_src = patterns.textures.sample_rect(
-            &mut f32_buffer,
-            atlas_binding,
-            task_id1,
-            &task1_dst_rect.cast_unit(),
-            0.7,
-            false,
+        renderers.rectangles.fill_rect(
+            &mut task_ctx2,
+            &SurfaceRect {
+                min: point(-10.0, -10.0),
+                max: point(500.0, 500.0),
+            },
+            Sides::LEFT | Sides::RIGHT | Sides::ALL,
+            gradient,
         );
-        renderers
-            .rectangles
-            .fill_rect(&mut stack.ctx(), &task1_dst_rect, Sides::ALL, img_src);
+
+        let atlas_loc2 = stack.pop().unwrap();
+
+        let mut ctx = stack.render_ctx().unwrap();
 
         let img_bounds = SurfaceRect {
             min: point(260.0, 1000.0),
@@ -1499,15 +1504,18 @@ fn paint_scene(
         };
         let img_src = patterns.textures.sample_rect(
             &mut f32_buffer,
-            atlas_binding,
-            task_id2,
+            atlas_loc2.binding,
+            atlas_loc2.gpu_address,
             &img_bounds.cast_unit(),
             0.5,
             false,
         );
-        renderers
-            .rectangles
-            .fill_rect(&mut stack.ctx(), &img_bounds, Sides::ALL, img_src);
+        renderers.rectangles.fill_rect(
+            &mut ctx,
+            &img_bounds,
+            Sides::ALL,
+            img_src,
+        );
 
         let stretched = frame
             .transforms
@@ -1523,7 +1531,7 @@ fn paint_scene(
                 .non_uniform(&mut f32_buffer, &rect, 20.0, 30.0, 40.0, 1350.0);
 
         renderers.rectangles.fill_transformed_rect(
-            &mut stack.ctx(),
+            &mut ctx,
             stretched,
             &rect,
             Sides::ALL,
@@ -1540,7 +1548,7 @@ fn paint_scene(
 
         let fill: FilledPath = builder.build().into();
         renderers.fill(fill_renderer).fill_path(
-            &mut stack.ctx(),
+            &mut ctx,
             frame.transforms.identity(),
             fill, //.inverted(),
             patterns
@@ -1624,14 +1632,14 @@ fn paint_scene(
             let transform = frame.transforms.get(view_transform);
             let offset_path = builder2.build();
             renderers.tiling.fill_path(
-                &mut stack.ctx(),
+                &mut ctx,
                 transform,
                 offset_path.clone(),
                 patterns.colors.add(Color::RED),
             );
 
             renderers.meshes.stroke_path(
-                &mut stack.ctx(),
+                &mut ctx,
                 transform,
                 offset_path.clone(),
                 1.0,
@@ -1643,7 +1651,7 @@ fn paint_scene(
                 }),
             );
             renderers.meshes.stroke_path(
-                &mut stack.ctx(),
+                &mut ctx,
                 transform,
                 path_to_offset.clone(),
                 1.0,
@@ -1664,7 +1672,7 @@ fn paint_scene(
             b.quadratic_bezier_to(point(200.0, 300.0), point(110.0, 200.0));
             b.end(false);
             renderers.meshes.stroke_path(
-                &mut stack.ctx(),
+                &mut ctx,
                 transform,
                 b.build(),
                 1.0,
@@ -1678,7 +1686,7 @@ fn paint_scene(
                 match evt {
                     PathEvent::Begin { at } => {
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: at.cast_unit(),
@@ -1690,7 +1698,7 @@ fn paint_scene(
                     }
                     PathEvent::Line { to, .. } => {
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: to.cast_unit(),
@@ -1702,7 +1710,7 @@ fn paint_scene(
                     }
                     PathEvent::Quadratic { ctrl, to, .. } => {
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: ctrl.cast_unit(),
@@ -1712,7 +1720,7 @@ fn paint_scene(
                             blue,
                         );
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: to.cast_unit(),
@@ -1724,7 +1732,7 @@ fn paint_scene(
                     }
                     PathEvent::Cubic { ctrl1, ctrl2, to, .. } => {
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: ctrl1.cast_unit(),
@@ -1734,7 +1742,7 @@ fn paint_scene(
                             blue,
                         );
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: ctrl2.cast_unit(),
@@ -1744,7 +1752,7 @@ fn paint_scene(
                             blue,
                         );
                         renderers.meshes.fill_circle(
-                            &mut stack.ctx(),
+                            &mut ctx,
                             transform,
                             Circle {
                                 center: to.cast_unit(),
