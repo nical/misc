@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use crate::allocator::ChunkPool;
 use crate::allocator::frame::WorkerAllocators;
 use crate::gpu::{GpuBuffer, GpuStreams, StagingBufferPool, UploadStats};
-use crate::render_pass::{BuiltRenderPass, PassRenderContext};
+use crate::render_pass::{BuiltRenderPass, PassEncoderContext};
 use crate::resources::{Allocation, GpuResource, GpuResources, ResourceIndex, ResourceKey};
 use crate::shading::{RenderPipelineBuilder, RenderPipelines, Shaders};
 use crate::transfer::{Transfer, Transfers};
@@ -282,7 +282,7 @@ impl Instance {
 
         //let profiler_query = self.gpu_profiler.begin_query("gpu time", encoder);
 
-        let mut ctx = PassRenderContext {
+        let mut ctx = PassEncoderContext {
             encoder,
             resources: &self.resources,
             bindings: &bindings,

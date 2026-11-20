@@ -282,7 +282,7 @@ impl BuiltRenderPass {
 
     pub fn render(
         &self,
-        ctx: &mut PassRenderContext,
+        ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
     ) {
         let mut commands = RenderCommands::new();
@@ -471,7 +471,7 @@ impl RenderCommands {
 
     pub fn render_pass(
         &self,
-        ctx: &mut PassRenderContext,
+        ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
         size: SurfaceIntSize,
         io: &RenderPassIo,
@@ -485,14 +485,14 @@ impl RenderCommands {
     fn render_pre_pass(
         &self,
         _pre_pass: &RenderCommandId,
-        _ctx: &mut PassRenderContext,
+        _ctx: &mut PassEncoderContext,
     ) {
         // TODO
     }
 
     fn render_sub_pass(
         &self,
-        ctx: &mut PassRenderContext,
+        ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
         sub_pass: &SubPass,
         size: SurfaceIntSize,
@@ -739,7 +739,8 @@ impl RenderCommands {
         stats.render_time += time;
     }
 }
-pub struct PassRenderContext<'l> {
+
+pub struct PassEncoderContext<'l> {
     pub encoder: &'l mut wgpu::CommandEncoder,
     pub resources: &'l GpuResources,
     pub bindings: &'l dyn BindingResolver,

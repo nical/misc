@@ -1,5 +1,5 @@
 use crate::BindingsId;
-use crate::render_pass::PassRenderContext;
+use crate::render_pass::PassEncoderContext;
 use crate::units::{SurfaceIntPoint, SurfaceIntRect, SurfaceIntSize};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl Transfer {
     pub fn run(
         &mut self,
         transfers: &mut Transfers,
-        ctx: &mut PassRenderContext,
+        ctx: &mut PassEncoderContext,
         device: &wgpu::Device,
     ) {
         match self {
