@@ -315,6 +315,7 @@ impl BindingResolver for () {
 
 /// Parameters for the renderering stage.
 pub struct RenderContext<'a, 'b> {
+    pub device: &'a wgpu::Device,
     pub render_pipelines: &'a RenderPipelines,
     pub resources: &'a resources::GpuResources,
     pub bindings: &'a dyn BindingResolver,

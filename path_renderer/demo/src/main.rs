@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 //use core::lyon::path::traits::PathBuilder;
 use rectangles::{RectangleRenderer, Rectangles};
+use compute_fill::{ComputeFill, ComputeFillRenderer};
 //use stats::{StatsRenderer, StatsRendererOptions, Overlay};
 //use stats::views::{Column, Counter, Layout, Style};
 use bands::{Bands, BandsOptions, BandsRenderer};
@@ -101,6 +102,8 @@ struct Renderers {
     slug: SlugRenderer,
     vger: VgerRenderer,
     bands: BandsRenderer,
+    /// None if the device can't write to the color format from compute shaders.
+    compute_fill: Option<ComputeFillRenderer>,
 }
 
 impl Renderers {
@@ -114,6 +117,9 @@ impl Renderers {
         self.slug.begin_frame();
         self.vger.begin_frame();
         self.bands.begin_frame();
+        if let Some(compute_fill) = &mut self.compute_fill {
+            compute_fill.begin_frame();
+        }
     }
 
     fn fill(&mut self, idx: usize) -> &mut dyn FillPath {
@@ -351,6 +357,13 @@ impl App {
             required_features.features_wgpu |= wgpu::FeaturesWGPU::TIMESTAMP_QUERY_INSIDE_PASSES;
             required_features.features_webgpu |= wgpu::FeaturesWebGPU::TIMESTAMP_QUERY;
         }
+        // The default color format is bgra8unorm, which needs a feature to be
+        // used as a storage texture by the compute_fill renderer.
+        let bgra8_storage = wgpu::FeaturesWebGPU::BGRA8UNORM_STORAGE;
+        let compute_fill_supported = adapter.features().features_webgpu.contains(bgra8_storage);
+        if compute_fill_supported {
+            required_features.features_webgpu |= bgra8_storage;
+        }
         // create a device and a queue
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
@@ -473,6 +486,9 @@ impl App {
             slug: slug_factory.new_renderer(6),
             vger: vger.new_renderer(&device, &instance.shaders, 7),
             bands: bands.new_renderer(&device, &instance.shaders, 8),
+            compute_fill: compute_fill_supported.then(|| {
+                ComputeFill::new(&device, instance.shaders.defaults.color_format()).new_renderer(9)
+            }),
         };
 
         renderers.tiling.tolerance = tolerance;
@@ -979,7 +995,13 @@ impl App {
             &mut self.renderers.slug,
             &mut self.renderers.vger,
             &mut self.renderers.bands,
+            // Must stay last: it is absent when unsupported.
         ];
+        let mut renderers: Vec<&mut dyn Renderer> = renderers.into_iter().map(|r| &mut **r).collect();
+        if let Some(compute_fill) = &mut self.renderers.compute_fill {
+            renderers.push(compute_fill);
+        }
+        let renderers = &mut renderers[..];
 
         stack.finish(&mut frame.passes, &mut frame.resources);
 
@@ -1495,6 +1517,55 @@ fn paint_scene(
         );
 
         let atlas_loc2 = stack.pop().unwrap();
+
+        if let Some(compute_fill) = &mut renderers.compute_fill {
+            // Allocate a target in a pooled storage texture without drawing
+            // into it. Its render pass is empty and doesn't clear, so it is
+            // skipped and the content written by the compute pass is kept.
+            stack.push(
+                &mut f32_buffer,
+                &StackLevelParams {
+                    bounds: SurfaceIntRect::from_size(SurfaceIntSize::new(120, 80)),
+                    kind: core::resources::TextureKind::color_attachment().with_storage(),
+                    load_op: LoadOp::DontCare,
+                    msaa: false,
+                    depth: false,
+                    stencil: false,
+                },
+            );
+            let target_rect = stack.current_render_task().unwrap().target_rect;
+            let target = stack.pop().unwrap();
+
+            // The compute level is above the pooled level so it runs before
+            // the current level samples the result.
+            let mut compute_ctx = stack.push_compute();
+            compute_fill.fill_rect(
+                &mut compute_ctx,
+                target.binding,
+                target_rect,
+                Color { r: 255, g: 140, b: 0, a: 255 },
+            );
+            stack.pop_compute().unwrap();
+
+            let dst_rect = SurfaceRect::from_origin_and_size(
+                point(400.0, 1000.0),
+                target_rect.size().to_f32(),
+            );
+            let src = patterns.textures.sample_rect(
+                &mut f32_buffer,
+                target.binding,
+                target.gpu_address,
+                &dst_rect.cast_unit(),
+                1.0,
+                true,
+            );
+            renderers.rectangles.fill_rect(
+                &mut stack.render_ctx().unwrap(),
+                &dst_rect,
+                Sides::ALL,
+                src,
+            );
+        }
 
         let mut ctx = stack.render_ctx().unwrap();
 

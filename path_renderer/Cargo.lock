@@ -434,6 +434,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "compute_fill"
+version = "0.1.0"
+dependencies = [
+ "core",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -599,6 +606,7 @@ version = "0.1.0"
 dependencies = [
  "bands",
  "color-backtrace",
+ "compute_fill",
  "core",
  "debug_overlay",
  "env_logger",

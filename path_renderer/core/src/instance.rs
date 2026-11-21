@@ -283,6 +283,7 @@ impl Instance {
         //let profiler_query = self.gpu_profiler.begin_query("gpu time", encoder);
 
         let mut ctx = PassEncoderContext {
+            device: &self.device,
             encoder,
             resources: &self.resources,
             bindings: &bindings,

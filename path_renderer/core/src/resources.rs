@@ -53,6 +53,7 @@ impl TextureKind {
     const COPY_DST: u16 = 1 << 6;
     const BINDING: u16 = 1 << 7;
     const ATTACHMENT: u16 = 1 << 8;
+    const STORAGE: u16 = 1 << 9;
 
     pub const fn color() -> Self {
         TextureKind(0)
@@ -101,6 +102,11 @@ impl TextureKind {
         } else {
             TextureKind(self.0 & !Self::MSAA)
         }
+    }
+
+    /// The texture can be written to by compute shaders as a storage texture.
+    pub const fn with_storage(self) -> Self {
+        TextureKind(self.0 | Self::STORAGE)
     }
 
     pub const fn with_copy_src(self) -> Self {
@@ -153,6 +159,10 @@ impl TextureKind {
         self.0 & Self::MSAA != 0
     }
 
+    pub const fn is_storage(self) -> bool {
+        self.0 & Self::STORAGE != 0
+    }
+
     pub const fn is_copy_src(self) -> bool {
         self.0 & Self::COPY_SRC != 0
     }
@@ -189,6 +199,9 @@ impl fmt::Debug for TextureKind {
         }
         if self.is_binding() {
             write!(f, "|binding")?;
+        }
+        if self.is_storage() {
+            write!(f, "|storage")?;
         }
         if self.is_copy_src() {
             write!(f, "|copy-src")?;
@@ -564,6 +577,7 @@ impl TemporaryResources {
         usage.set(wgpu::TextureUsages::COPY_DST, kind.is_copy_dst());
         usage.set(wgpu::TextureUsages::RENDER_ATTACHMENT, kind.is_attachment() | kind.is_depth_stencil());
         usage.set(wgpu::TextureUsages::TEXTURE_BINDING, kind.is_binding());
+        usage.set(wgpu::TextureUsages::STORAGE_BINDING, kind.is_storage());
 
         let format = if kind.is_color() {
             shaders.defaults.color_format()

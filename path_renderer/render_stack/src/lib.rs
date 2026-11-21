@@ -437,6 +437,13 @@ impl RenderStack {
             };
             let mut built_pass = level.pass.end();
 
+            // A pass without draws only matters for its clear. Skipping it also
+            // preserves content written into the target by other means, for
+            // example by a compute level.
+            if built_pass.is_empty() && level.load_op != LoadOp::Clear {
+                continue;
+            }
+
             built_pass.set_color_attachments(&[
                 ColorAttachment {
                     non_msaa: Some(level.binding),
@@ -901,7 +908,8 @@ mod tests {
         push_root(&mut stack, &mut f32_buffer);
 
         // The first 2000x2000 task almost fills the default 2048x2048 atlas.
-        let big = params(COLOR, 2000, 2000);
+        // The clear keeps the otherwise empty pass from being skipped.
+        let big = StackLevelParams { load_op: LoadOp::Clear, ..params(COLOR, 2000, 2000) };
         stack.push(&mut f32_buffer, &big);
         let t1 = *stack.current_render_task().unwrap();
         assert!(stack.built_render_passes.is_empty());
@@ -937,7 +945,7 @@ mod tests {
         // Levels 2 and 3, both with a 2048x2048 atlas.
         stack.push(&mut f32_buffer, &params(COLOR, 1000, 1000));
         let mid = *stack.current_render_task().unwrap();
-        let big = params(COLOR, 2000, 2000);
+        let big = StackLevelParams { load_op: LoadOp::Clear, ..params(COLOR, 2000, 2000) };
         stack.push(&mut f32_buffer, &big);
         let num_resources = stack.resources.len();
         let b3 = stack.pop().unwrap().binding;
