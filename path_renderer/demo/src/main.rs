@@ -1013,8 +1013,12 @@ impl App {
                 rect: Some(rect),
                 callback: Some(Box::new(move |result| {
                     let readback = result.unwrap();
-                    let mut data = Vec::with_capacity(readback.data.len());
-                    data.extend_from_slice(readback.data);
+                    let mut data = Vec::with_capacity(
+                        readback.unpadded_bytes_per_row as usize * readback.size.height as usize
+                    );
+                    for row in readback.rows() {
+                        data.extend_from_slice(row);
+                    }
                     sender.send((
                         data,
                         readback.size.width as u32,

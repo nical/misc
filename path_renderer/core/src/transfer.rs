@@ -8,9 +8,27 @@ pub enum ReadbackError {
 }
 
 pub struct ReadbackImage<'l> {
+    /// Pixel data, `bytes_per_row` bytes per row.
     pub data: &'l [u8],
     pub size: SurfaceIntSize,
+    /// Distance in bytes between the start of two consecutive rows,
+    /// including row padding.
+    pub stride: u32,
+    /// Size in bytes of the pixel data of a row, excluding padding.
+    /// TODO: Store the format and derive this instead.
+    pub unpadded_bytes_per_row: u32,
     // pub format: ImageFormat,
+}
+
+impl<'l> ReadbackImage<'l> {
+    /// Iterate over the pixel data of each row, excluding padding.
+    pub fn rows(&self) -> impl Iterator<Item = &'l [u8]> + 'l {
+        let unpadded = self.unpadded_bytes_per_row as usize;
+        self.data
+            .chunks(self.stride as usize)
+            .take(self.size.height as usize)
+            .map(move |row| &row[..unpadded])
+    }
 }
 
 pub type ImageReadbackCallback = Box<dyn FnOnce(Result<ReadbackImage, ReadbackError>) + Send>;
@@ -71,9 +89,13 @@ impl Transfer {
                 let rect = rect.unwrap_or(SurfaceIntRect::from_size(texture_size));
                 let size = rect.size();
 
+                let unpadded_bytes_per_row = size.width as u32 * bpp;
+                let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+
                 let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("readback buffer"),
-                    size: size.width as u64 * size.height as u64 * bpp as u64,
+                    size: bytes_per_row as u64 * size.height as u64,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
@@ -93,7 +115,7 @@ impl Transfer {
                         buffer: &readback_buffer,
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 0,
-                            bytes_per_row: Some(size.width as u32 * bpp as u32),
+                            bytes_per_row: Some(bytes_per_row),
                             rows_per_image: None,
                         },
                     },
@@ -107,6 +129,8 @@ impl Transfer {
                 transfers.pending_readbacks.push(PendingReadback {
                     buffer: readback_buffer,
                     size,
+                    bytes_per_row,
+                    unpadded_bytes_per_row,
                     format,
                     callback: callback.take(),
                 });
@@ -121,6 +145,8 @@ impl Transfer {
 struct PendingReadback {
     buffer: wgpu::Buffer,
     size: SurfaceIntSize,
+    bytes_per_row: u32,
+    unpadded_bytes_per_row: u32,
     #[allow(unused)]
     format: wgpu::TextureFormat,
     callback: Option<ImageReadbackCallback>,
@@ -143,6 +169,8 @@ impl Transfers {
         for readback in &mut self.pending_readbacks {
             if let Some(callback) = readback.callback.take() {
                 let size = readback.size;
+                let bytes_per_row = readback.bytes_per_row;
+                let unpadded_bytes_per_row = readback.unpadded_bytes_per_row;
                 let readback_buffer = readback.buffer.clone();
                 readback.buffer.map_async(
                     wgpu::MapMode::Read,
@@ -154,6 +182,8 @@ impl Transfers {
                                 let image = ReadbackImage {
                                     size,
                                     data: &view[..],
+                                    stride: bytes_per_row,
+                                    unpadded_bytes_per_row,
                                 };
                                 callback(Ok(image));
                             }
