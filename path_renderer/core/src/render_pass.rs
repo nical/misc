@@ -638,9 +638,10 @@ impl RenderCommands {
         };
 
         let mut prev_renderer = None;
-        let mut start_idx = sub_pass.ordered.start;
+        let mut start_idx = sub_pass.order_independent.start;
 
-        for (idx, command) in self.order_independent[sub_pass.order_independent.clone()].iter().enumerate() {
+        for idx in sub_pass.order_independent.clone() {
+            let command = &self.order_independent[idx];
             let scissor_changed = command.scissor != current_scissor;
             if (Some(command.renderer) != prev_renderer || scissor_changed) && prev_renderer.is_some() {
                 let commands = &self.order_independent[start_idx..idx];
@@ -689,7 +690,8 @@ impl RenderCommands {
 
         let mut prev_renderer = None;
         let mut start_idx = sub_pass.ordered.start;
-        for (idx, command) in self.ordered[sub_pass.ordered.clone()].iter().enumerate() {
+        for idx in sub_pass.ordered.clone() {
+            let command = &self.ordered[idx];
             let scissor_changed = command.scissor != current_scissor;
             if (Some(command.renderer) != prev_renderer || scissor_changed) && prev_renderer.is_some() {
                 let commands = &self.ordered[start_idx..idx];
@@ -760,9 +762,10 @@ impl RenderCommands {
         let profiler_query = ctx.gpu_profiler.begin_query("compute pass", &mut wgpu_pass);
 
         let mut prev_renderer = None;
-        let mut start_idx = sub_pass.ordered.start;
+        let mut start_idx = sub_pass.order_independent.start;
 
-        for (idx, command) in self.order_independent[sub_pass.order_independent.clone()].iter().enumerate() {
+        for idx in sub_pass.order_independent.clone() {
+            let command = &self.order_independent[idx];
             if (Some(command.renderer) != prev_renderer) && prev_renderer.is_some() {
                 let commands = &self.order_independent[start_idx..idx];
                 let renderer_idx = prev_renderer.unwrap() as usize;
@@ -805,7 +808,8 @@ impl RenderCommands {
 
         let mut prev_renderer = None;
         let mut start_idx = sub_pass.ordered.start;
-        for (idx, command) in self.ordered[sub_pass.ordered.clone()].iter().enumerate() {
+        for idx in sub_pass.ordered.clone() {
+            let command = &self.ordered[idx];
             if Some(command.renderer) != prev_renderer && prev_renderer.is_some() {
                 let commands = &self.ordered[start_idx..idx];
                 let renderer_idx = prev_renderer.unwrap() as usize;
