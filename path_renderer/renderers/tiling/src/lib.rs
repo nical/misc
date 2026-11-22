@@ -4,6 +4,8 @@ pub extern crate core;
 pub use core::lyon;
 
 mod renderer;
+mod compute;
+mod cpu_profile;
 pub mod tiler;
 pub mod occlusion;
 mod flatten;
@@ -17,6 +19,7 @@ use core::gpu::{GpuBufferDescriptor, GpuBufferResources};
 use core::shading::{Shaders, PipelineDefaults, GeometryDescriptor, GeometryId, BindGroupLayout, BindGroupLayoutId, Binding, Varying, VertexAtribute};
 
 pub use renderer::*;
+pub use compute::ComputeTilingOptions;
 
 pub use core::lyon::lyon_tessellation::FillRule;
 use tiler::{EncodedPathInfo, EDGE_UNITS_PER_PIXEL, TILE_SIZE};
@@ -76,6 +79,11 @@ pub struct RendererOptions {
     /// same draw call. It can avoid a large number of batches when both
     /// the CPU and GPU occlusion methods are disabled.
     pub no_opaque_batches: bool,
+    /// Sort and scan the binned edges in compute shaders instead of on the CPU.
+    ///
+    /// CPU occlusion culling and parallel preparation are not supported in
+    /// this mode and are ignored.
+    pub compute_tiling: Option<ComputeTilingOptions>,
 }
 
 impl Default for RendererOptions {
@@ -84,6 +92,7 @@ impl Default for RendererOptions {
             occlusion: Occlusion::default(),
             tolerance: 0.25,
             no_opaque_batches: false,
+            compute_tiling: None,
         }
     }
 }
@@ -367,6 +376,11 @@ impl Tiling {
 
             mask_tiles_scratch: Vec::new(),
             occlusion_scratch: crate::occlusion::OcclusionBuffer::disabled(),
+            compute_tilers: Vec::new(),
+            compute_chunks: Vec::new(),
+
+            compute: options.compute_tiling.map(crate::compute::ComputeTiling::new),
+            profile: Default::default(),
         }
     }
 }

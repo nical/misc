@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 pub use bitflags;
 pub use smallvec;
 pub use bytemuck;
+pub use wgpu_profiler;
 pub use lyon::geom;
 use resources::GpuResources;
 use transform::Transforms;

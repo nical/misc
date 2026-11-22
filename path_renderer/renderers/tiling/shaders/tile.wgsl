@@ -74,7 +74,25 @@ fn fetch_path(path_idx: u32) -> PathInfo {
     return path;
 }
 
+// Placeholder instance written by the compute tiling in the unused part of
+// the instance ranges it reserves. See tile_compute.wgsl.
+const NULL_INSTANCE: u32 = 0xFFFFFFFFu;
+
 fn geometry_vertex(vertex_index: u32, instance_data: vec4<u32>) -> GeometryVertex {
+    if (instance_data.x == NULL_INSTANCE) {
+        // All vertices at the same position: the quad has no area.
+        return GeometryVertex(
+            vec4f(0.0, 0.0, 0.0, 1.0),
+            vec2f(0.0),
+            0u,
+            vec2f(0.0),
+            vec2u(0u),
+            0i,
+            0u,
+            0.0,
+        );
+    }
+
     var uv = rect_get_uv(vertex_index);
     var tile = decode_instance(instance_data);
 

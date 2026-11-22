@@ -165,6 +165,8 @@ struct App {
     png_out: Option<String>,
 
     asap: bool,
+    /// Benchmarking aid, see `GpuLoad`.
+    gpu_load: Option<GpuLoad>,
     z_buffer: Option<bool>,
 }
 
@@ -242,7 +244,46 @@ impl App {
         let mut read_size = false;
         let mut gpu_profiling_enabled = false;
         let mut overlay_enabled = false;
+        let mut read_compute_tiling = false;
+        let mut compute_tiling = None;
         for arg in &args {
+            if read_compute_tiling {
+                // reserved[+indopaque|+noindopaque|+indopaque<P>][+cpulargesort|+gsort|+gsort<N>]
+                //
+                // Starts from the default options. `+indopaque<P>` sets
+                // `indirect_opaque_min_paths` (`+indopaque`: every frame,
+                // `+noindopaque`: never). `+gsort<N>` sends the paths with
+                // more than N events to the global GPU sort (`+gsort`: the
+                // paths too large for the per-workgroup sort, 1024 events),
+                // `+cpulargesort` (default) sorts these on the CPU.
+                let parts: Vec<&str> = arg.split('+').collect();
+                if parts[0] != "reserved" && parts[0] != "default" {
+                    panic!("--compute-tiling: unknown mode {:?}, expected \"reserved\"", parts[0]);
+                }
+                let mut options = tiling::ComputeTilingOptions::default();
+                let number = |part: &str, prefix: &str| part
+                    .strip_prefix(prefix)
+                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .map(|v| v.parse::<u32>().expect("--compute-tiling: invalid number"));
+                for &part in &parts[1..] {
+                    match part {
+                        "indopaque" => options.indirect_opaque_min_paths = 0,
+                        "noindopaque" => options.indirect_opaque_min_paths = u32::MAX,
+                        "cpulargesort" => options.global_sort_above = u32::MAX,
+                        "gsort" => options.global_sort_above = 1024,
+                        _ => {
+                            if let Some(paths) = number(part, "indopaque") {
+                                options.indirect_opaque_min_paths = paths;
+                            } else if let Some(events) = number(part, "gsort") {
+                                options.global_sort_above = events;
+                            } else {
+                                panic!("--compute-tiling: unknown flag {:?}", part);
+                            }
+                        }
+                    }
+                }
+                compute_tiling = Some(options);
+            }
             if read_tolerance {
                 tolerance = arg.parse::<f32>().unwrap();
                 println!("tolerance: {}", tolerance);
@@ -311,6 +352,7 @@ impl App {
             read_occlusion = arg == "--occlusion";
             read_png_out = arg == "--png";
             read_size = arg == "--size";
+            read_compute_tiling = arg == "--compute-tiling";
             parallel |= arg == "--parallel";
             gpu_profiling_enabled |= arg == "--gpu-profiling";
             overlay_enabled |= arg == "--overlay";
@@ -363,6 +405,19 @@ impl App {
         let compute_fill_supported = adapter.features().features_webgpu.contains(bgra8_storage);
         if compute_fill_supported {
             required_features.features_webgpu |= bgra8_storage;
+        }
+        // The compute tiling sorts the events with subgroup operations.
+        if adapter.features().features_wgpu.contains(wgpu::FeaturesWGPU::SUBGROUP) {
+            required_features.features_wgpu |= wgpu::FeaturesWGPU::SUBGROUP;
+        } else if compute_tiling.is_some() {
+            eprintln!("--compute-tiling requires subgroup support, which the adapter lacks. Using CPU tiling.");
+            compute_tiling = None;
+        }
+        // The compute tiling's indirect opaque draws start at a slot computed
+        // on the GPU.
+        let first_instance = wgpu::FeaturesWebGPU::INDIRECT_FIRST_INSTANCE;
+        if adapter.features().features_webgpu.contains(first_instance) {
+            required_features.features_webgpu |= first_instance;
         }
         // create a device and a queue
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -467,6 +522,8 @@ impl App {
             },
         );
 
+        let gpu_load = GpuLoad::from_env(&device);
+
         let mut renderers = Renderers {
             tiling: tiling.new_renderer(
                 &device,
@@ -476,6 +533,7 @@ impl App {
                     tolerance,
                     occlusion: occlusion_mode,
                     no_opaque_batches: !occlusion_mode.cpu && !occlusion_mode.gpu,
+                    compute_tiling,
                 },
             ),
             stencil: stencil_and_cover.new_renderer(1),
@@ -565,6 +623,7 @@ impl App {
             paths,
             png_out,
             asap,
+            gpu_load,
             z_buffer,
         })
     }
@@ -964,6 +1023,15 @@ impl App {
             transform,
         );
 
+        if self.renderers.tiling.uses_compute_tiling() {
+            // The compute tiling feeds the tiling batches of every render pass.
+            // Pushing its compute level after everything else has been recorded
+            // puts it at the top of the stack, so it runs first.
+            let mut compute_ctx = stack.push_compute();
+            self.renderers.tiling.add_compute_tiling(&mut compute_ctx);
+            stack.pop_compute().unwrap();
+        }
+
         let root_binding = stack.pop().unwrap().binding;
         let readback_binding = render_to_png.then_some((root_binding, root_task.target_rect));
 
@@ -984,6 +1052,11 @@ impl App {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+
+        if let Some(load) = &self.gpu_load {
+            let profiler = self.instance.gpu_profiling_enabled.then_some(&self.instance.gpu_profiler);
+            load.encode(&mut encoder, profiler);
+        }
 
         let renderers = &mut [
             &mut self.renderers.tiling as &mut dyn Renderer,
@@ -1039,6 +1112,12 @@ impl App {
         let stats =
             self.instance
                 .render_frame(frame, &[], external_attachments, &mut encoder, renderers);
+
+        if let Some(load) = &self.gpu_load {
+            let profiler = self.instance.gpu_profiling_enabled.then_some(&self.instance.gpu_profiler);
+            load.encode_end(&mut encoder, profiler);
+        }
+        self.instance.resolve_gpu_queries(&mut encoder);
 
         if self.view.debug_overlay && !render_to_png {
             let fv = frame_view.as_ref().unwrap();
@@ -2156,5 +2235,244 @@ impl FillPath for BandsRenderer {
         pattern: BuiltPattern,
     ) {
         self.fill_path(ctx, transform, &path, pattern);
+    }
+}
+
+/// Benchmarking aid: an ALU-only compute dispatch at the start of each frame.
+///
+/// Enabled by setting `DEMO_GPU_LOAD` to a number of loop iterations. Keeping
+/// the GPU busy prevents it from lowering its clocks when the frame rate is
+/// limited by the CPU, which otherwise skews GPU timestamp comparisons.
+///
+/// `DEMO_GPU_MEM_LOAD` adds a memory-bound dispatch that reads and writes
+/// that many MB. On integrated GPUs the memory clock is managed separately
+/// from the shader clock, so the duration of this dispatch ("gpu mem load")
+/// tracks the memory clock, and the one of the ALU dispatch ("gpu load")
+/// tracks the shader clock.
+///
+/// `DEMO_GPU_QUAD_LOAD` adds a render pass at the end of the frame ("gpu quad
+/// load") that draws that many instanced, blended 16x16 quads into a
+/// 1920x1116 offscreen target. Its duration tracks a GPU state that the two
+/// other gauges don't see, in which draws of many small instances (such as
+/// the tiling renderer's mask draw) take about 1.4-2x longer. On the 680M,
+/// 400000 instances take about 3.4 ms in the fast state and 4.9 ms in the
+/// slow one.
+struct GpuLoad {
+    pipeline: Option<(wgpu::ComputePipeline, wgpu::BindGroup)>,
+    mem: Option<(wgpu::ComputePipeline, wgpu::BindGroup, u32)>,
+    quads: Option<(wgpu::RenderPipeline, wgpu::TextureView, u32)>,
+}
+
+impl GpuLoad {
+    fn from_env(device: &wgpu::Device) -> Option<Self> {
+        let pipeline = Self::alu_load(device);
+        let mem = Self::mem_load(device);
+        let quads = Self::quad_load(device);
+        if pipeline.is_none() && mem.is_none() && quads.is_none() {
+            return None;
+        }
+        Some(GpuLoad { pipeline, mem, quads })
+    }
+
+    fn quad_load(device: &wgpu::Device) -> Option<(wgpu::RenderPipeline, wgpu::TextureView, u32)> {
+        let instances: u32 = std::env::var("DEMO_GPU_QUAD_LOAD").ok()?.parse().ok()?;
+        let src = "
+            @vertex
+            fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
+                // One 16x16 tile per instance, in rows of 120 tiles.
+                let corner = vec2f(f32(i & 1u), f32((i >> 1u) & 1u));
+                let tile = vec2f(f32(inst % 120u), f32((inst / 120u) % 70u));
+                let px = (tile + corner) * 16.0 / vec2f(1920.0, 1116.0);
+                return vec4f(px * 2.0 - 1.0, 0.0, 1.0);
+            }
+            @fragment
+            fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                return vec4f(fract(pos.x * 0.01), fract(pos.y * 0.01), 0.5, 0.5);
+            }
+        ";
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_quad_load"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gpu_quad_load"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_quad_load"),
+            size: wgpu::Extent3d { width: 1920, height: 1116, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Some((pipeline, view, instances))
+    }
+
+    fn mem_load(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindGroup, u32)> {
+        let mb: u64 = std::env::var("DEMO_GPU_MEM_LOAD").ok()?.parse().ok()?;
+        // Each thread reads and writes one vec4 in each of the two halves.
+        let size = (mb << 20).max(1 << 20);
+        let workgroups = (size / 2 / 16 / 64) as u32;
+        let src = "
+            @group(0) @binding(0) var<storage, read_write> data: array<vec4f>;
+            @compute @workgroup_size(64)
+            fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) n: vec3u) {
+                let half = n.x * 64u;
+                let i = id.x;
+                data[i + half] = data[i] + vec4f(1.0);
+            }
+        ";
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_mem_load"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_mem_load"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_mem_load"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_mem_load"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        Some((pipeline, bind_group, workgroups))
+    }
+
+    fn alu_load(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindGroup)> {
+        let iterations: u32 = std::env::var("DEMO_GPU_LOAD").ok()?.parse().ok()?;
+        let src = format!("
+            @group(0) @binding(0) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(64)
+            fn main(@builtin(global_invocation_id) id: vec3u) {{
+                var x = f32(id.x);
+                for (var i = 0u; i < {iterations}u; i++) {{
+                    x = fma(x, 1.0001, 0.0001);
+                }}
+                // Never true in practice, keeps the loop alive.
+                if x == 12345.678 {{ out[0] = x; }}
+            }}
+        ");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_load"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_load"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_load"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_load"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        Some((pipeline, bind_group))
+    }
+
+    /// The dispatch is profiled as "gpu load" if a profiler is provided. It
+    /// is the same ALU-bound work every frame, so its duration tracks the
+    /// GPU clock.
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, profiler: Option<&core::wgpu_profiler::GpuProfiler>) {
+        if let Some((pipeline, bind_group, workgroups)) = &self.mem {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu_mem_load"),
+                timestamp_writes: None,
+            });
+            let query = profiler.map(|p| p.begin_query("gpu mem load", &mut pass));
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(*workgroups, 1, 1);
+            if let (Some(p), Some(q)) = (profiler, query) {
+                p.end_query(&mut pass, q);
+            }
+        }
+        let Some((pipeline, bind_group)) = &self.pipeline else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("gpu_load"),
+            timestamp_writes: None,
+        });
+        let query = profiler.map(|p| p.begin_query("gpu load", &mut pass));
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(1024, 1, 1);
+        if let (Some(p), Some(q)) = (profiler, query) {
+            p.end_query(&mut pass, q);
+        }
+    }
+
+    /// Encodes the end-of-frame gauges, profiled as "gpu quad load".
+    fn encode_end(&self, encoder: &mut wgpu::CommandEncoder, profiler: Option<&core::wgpu_profiler::GpuProfiler>) {
+        let Some((pipeline, view, instances)) = &self.quads else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("gpu_quad_load"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let query = profiler.map(|p| p.begin_query("gpu quad load", &mut pass));
+        pass.set_pipeline(pipeline);
+        pass.draw(0..4, 0..*instances);
+        if let (Some(p), Some(q)) = (profiler, query) {
+            p.end_query(&mut pass, q);
+        }
     }
 }

@@ -317,6 +317,7 @@ impl<R: Renderers> SinglePassReftest<R> {
         let mut renderer_list = Vec::new();
         renderers.get(&mut renderer_list);
         instance.render_frame(frame, &[], &[], &mut encoder, &mut renderer_list);
+        instance.resolve_gpu_queries(&mut encoder);
 
         instance.queue.submit(Some(encoder.finish()));
         instance.end_frame();

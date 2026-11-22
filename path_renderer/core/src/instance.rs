@@ -307,16 +307,20 @@ impl Instance {
 
         //self.gpu_profiler.end_query(encoder, profiler_query);
 
-        if self.gpu_profiling_enabled {
-            self.gpu_profiler.resolve_queries(encoder);
-        }
-
         stats.render_passes = frame.passes.render_passes.len() as u32;
         stats.draw_calls = stats.renderers.iter().map(|s| s.draw_calls).sum();
 
         stats.render_time_ms = ms(Instant::now() - render_start_time);
 
         stats
+    }
+
+    /// Resolves the frame's GPU profiler queries into `encoder`. Call it once
+    /// per frame after `render_frame` and after any other profiled work.
+    pub fn resolve_gpu_queries(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.gpu_profiling_enabled {
+            self.gpu_profiler.resolve_queries(encoder);
+        }
     }
 
     /// Should be called after submitting the frame.

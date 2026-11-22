@@ -12,6 +12,11 @@ use lyon::{path::PathEvent, geom::euclid::Transform2D};
 use crate::flatten::{Flattener, FlattenerLevien};
 use crate::{FillOptions, FillRule, Transform, TilePosition};
 use crate::occlusion::OcclusionBuffer;
+use crate::cpu_profile::{StepTicks, StepTimer};
+use crate::compute::{
+    ComputePath, ComputeTilingInput, MAX_GPU_SORTED_EVENTS, COMPUTE_PATH_GLOBAL_SORT, COMPUTE_PATH_INVERTED,
+    COMPUTE_PATH_NON_ZERO, COMPUTE_PATH_OPAQUE, COMPUTE_PATH_PRESORTED,
+};
 
 pub(crate) const TILE_SIZE: i32 = 16;
 const TILE_SIZE_F32: f32 = TILE_SIZE as f32;
@@ -84,11 +89,19 @@ pub struct Tiler {
     edge_buffer: Vec<EncodedEdge>,
     // Scratch space for sort_events.
     sort_buffer: Vec<Event>,
+    // Scratch space for push_compute_events.
+    compute_scratch: Vec<u32>,
     sort_counts: Vec<u32>,
     // Whether segments of the current path can lie outside the culling
     // rect. False when the path's bounding rect is fully inside, which
     // lets the binning skip its per-segment culling tests.
     cull_segments: bool,
+    /// The tiles that the events of the current path can be in, from its
+    /// bounding box, for the compute tiling's instance bounds.
+    path_tile_box: Option<PathTileBox>,
+    /// Whether to accumulate the time of each step in `steps`.
+    pub(crate) profile_steps: bool,
+    pub(crate) steps: StepTicks,
 }
 
 // TODO: The inverted mode currently only works with 1 event bucket but
@@ -125,8 +138,12 @@ impl Tiler {
             },
             edge_buffer: Vec::with_capacity(32),
             sort_buffer: Vec::new(),
+            compute_scratch: Vec::new(),
             sort_counts: Vec::new(),
             cull_segments: true,
+            path_tile_box: None,
+            profile_steps: false,
+            steps: StepTicks::default(),
         }
     }
 
@@ -186,8 +203,331 @@ impl Tiler {
                 && aabb.max.x <= self.culling_rect.max.x + 1.0)
         });
 
+        let timer = StepTimer::start(self.profile_steps);
         self.tile_path(path, transform, &mut output.occlusion);
+        timer.stop(self.profile_steps, &mut self.steps.bin);
 
+        let path_index = self.push_path_info(options, pattern, &mut output.paths);
+
+        // The sort is timed separately inside generate_tiles.
+        let sort_before = self.steps.sort;
+        let timer = StepTimer::start(self.profile_steps);
+        self.generate_tiles(
+            options.fill_rule,
+            options.inverted,
+            path_index,
+            pattern,
+            output,
+        );
+        timer.stop(self.profile_steps, &mut self.steps.scan);
+        self.steps.scan -= self.steps.sort - sort_before;
+    }
+
+    /// Bin the path's edges on the CPU and hand the sorting and scanning of
+    /// the events over to the compute shaders.
+    pub(crate) fn fill_path_compute(
+        &mut self,
+        path: impl Iterator<Item = PathEvent>,
+        options: &FillOptions,
+        pattern: &BuiltPattern,
+        paths: &mut GpuBufferWriter,
+        output: &mut ComputeTilingInput,
+    ) {
+        profiling::scope!("Tiler::fill_path_compute");
+
+        let identity = Transform2D::identity();
+        let transform = options.transform.unwrap_or(&identity);
+
+        self.cull_segments = options.aabb.map_or(true, |aabb| {
+            !(aabb.min.y >= self.culling_rect.min.y - 1.0
+                && aabb.max.y <= self.culling_rect.max.y + 1.0
+                && aabb.max.x <= self.culling_rect.max.x + 1.0)
+        });
+
+        // Binning does not read the occlusion buffer.
+        let mut occlusion = OcclusionBuffer::disabled();
+        let timer = StepTimer::start(self.profile_steps);
+        self.tile_path(path, transform, &mut occlusion);
+        timer.stop(self.profile_steps, &mut self.steps.bin);
+
+        let path_index = self.push_path_info(options, pattern, paths);
+
+        if options.inverted {
+            // The scan only visits tiles that have events. A zero-winding
+            // event at the start of each row makes it visit every row so
+            // that the gaps between the path's tiles get filled.
+            let min_x = self.scissor_tiles.min.x.max(0) as u16;
+            for y in self.scissor_tiles.min.y.max(0)..self.scissor_tiles.max.y {
+                self.events[y as usize % EVENT_BUCKETS].push(Event::row_start(min_x, y as u16));
+            }
+        }
+
+        // Backdrop events land in the tile to the right of the crossing, and are
+        // dropped past the scissor rect. If the path ends left of the last tile
+        // column, no crossing is dropped, so the windings of each row sum to
+        // zero and no span can follow the last tile of a row.
+        let last_column = ((self.scissor_tiles.max.x - 1) * TILE_SIZE) as f32;
+        let rows_are_closed = !options.inverted
+            && options.aabb.map_or(false, |aabb| aabb.max.x + 1.0 < last_column);
+
+        self.path_tile_box = None;
+        if !options.inverted {
+            if let Some(aabb) = options.aabb {
+                self.path_tile_box = Some(self.path_tile_box(&aabb));
+            }
+        }
+
+        self.push_compute_path(options.fill_rule, options.inverted, rows_are_closed, path_index, pattern, output);
+    }
+
+    /// `fill_surface` for the compute tiling path.
+    pub(crate) fn fill_surface_compute(
+        &mut self,
+        pattern: &BuiltPattern,
+        opacity: f32,
+        z_index: u32,
+        render_task: RenderTaskAdress,
+        paths: &mut GpuBufferWriter,
+        output: &mut ComputeTilingInput,
+    ) {
+        let path_index = paths.push(PathInfo {
+            z_index,
+            pattern_data: pattern.data,
+            fill_rule: 0,
+            opacity,
+            render_task,
+            scissor: [
+                self.scissor.min.x as u32,
+                self.scissor.min.y as u32,
+                self.scissor.max.x as u32,
+                self.scissor.max.y as u32,
+            ],
+        }.encode());
+
+        for array in &mut self.events {
+            array.clear();
+        }
+
+        for y in self.scissor_tiles.min.y..self.scissor_tiles.max.y {
+            let x = self.scissor_tiles.max.x as u16;
+            let y = y as  u16;
+            let events = self.events(y as usize);
+            events.push(Event::backdrop(0, y, true));
+            events.push(Event::backdrop(x, y, false));
+        }
+
+        self.path_tile_box = None;
+        self.push_compute_path(FillRule::EvenOdd, false, false, path_index, pattern, output);
+    }
+
+    /// Move the binned events of the current path into the compute input.
+    fn push_compute_path(
+        &mut self,
+        fill_rule: FillRule,
+        inverted: bool,
+        rows_are_closed: bool,
+        path_index: GpuBufferAddress,
+        pattern: &BuiltPattern,
+        output: &mut ComputeTilingInput,
+    ) {
+
+        for bucket in 0..EVENT_BUCKETS {
+            let n = self.events[bucket].len();
+            if n == 0 {
+                continue;
+            }
+
+            let global_sort = n > output.global_sort_above as usize;
+            let presorted = global_sort || n > MAX_GPU_SORTED_EVENTS;
+            let mut tile_min = 0;
+            let mut tile_size = 0;
+            let mut tile_counts = None;
+            if global_sort {
+                let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+                for e in &self.events[bucket] {
+                    let key = e.tile_key() as u32;
+                    let (x, y) = (key & 0x3FF, key >> 10);
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+                tile_min = x0 | y0 << 16;
+                tile_size = (x1 - x0 + 1) | (y1 - y0 + 1) << 16;
+                let timer = StepTimer::start(self.profile_steps);
+                tile_counts = count_tiles_unsorted(
+                    &self.events[bucket],
+                    (x0, y0),
+                    (x1 - x0 + 1, y1 - y0 + 1),
+                    &mut self.sort_counts,
+                );
+                timer.stop(self.profile_steps, &mut self.steps.bounds);
+            } else if presorted {
+                let timer = StepTimer::start(self.profile_steps);
+                sort_events(&mut self.events[bucket], &mut self.sort_buffer, &mut self.sort_counts);
+                timer.stop(self.profile_steps, &mut self.steps.sort);
+            }
+            let event_offset = output.word_count;
+            let edge_base = output.event_count;
+            let timer = StepTimer::start(self.profile_steps);
+            let edge_count = push_compute_events(&self.events[bucket], presorted, &mut self.compute_scratch, output);
+            timer.stop(self.profile_steps, &mut self.steps.copy);
+
+            let timer = StepTimer::start(self.profile_steps);
+            if presorted && !global_sort {
+                tile_counts = Some(count_tiles_sorted(&self.events[bucket]));
+            }
+            let bounds = self.instance_bounds(bucket, tile_counts, rows_are_closed, edge_count);
+            timer.stop(self.profile_steps, &mut self.steps.bounds);
+            if check_bounds() {
+                self.check_instance_bounds(bucket, rows_are_closed, &bounds);
+            }
+            let (mask_tiles, spans) = (bounds.mask_tiles, bounds.spans);
+
+            let (mask_capacity, opaque_capacity) = if pattern.is_opaque {
+                (mask_tiles, spans)
+            } else {
+                (mask_tiles + spans, 0)
+            };
+
+            let mut flags = 0;
+            if fill_rule == FillRule::NonZero {
+                flags |= COMPUTE_PATH_NON_ZERO;
+            }
+            if inverted {
+                flags |= COMPUTE_PATH_INVERTED;
+            }
+            if pattern.is_opaque {
+                flags |= COMPUTE_PATH_OPAQUE;
+            }
+            if presorted {
+                flags |= COMPUTE_PATH_PRESORTED;
+            }
+            if global_sort {
+                flags |= COMPUTE_PATH_GLOBAL_SORT;
+            }
+
+            output.paths.push(ComputePath {
+                event_offset,
+                edge_base,
+                event_count: n as u32,
+                mask_offset: 0,
+                mask_capacity,
+                opaque_offset: 0,
+                opaque_capacity,
+                path_index: path_index.to_u32(),
+                flags,
+                max_tiles: self.scissor_tiles.max.x.max(0) as u32
+                    | (self.scissor_tiles.max.y.max(0) as u32) << 16,
+                batch: 0,
+                tile_min,
+                tile_size,
+            });
+            self.events[bucket].clear();
+        }
+    }
+
+    /// Bound the number of mask tiles and spans the compute scan produces for
+    /// the events of the current path.
+    ///
+    /// The scan emits one mask tile per tile with edges, and at most one span
+    /// after each tile with events. Spans after an edge tile that is directly
+    /// followed by another tile of the path are empty, and so is the span
+    /// after the last tile of a row when the row's windings sum to zero.
+    ///
+    /// With the distinct tile counts of the events, the bounds follow from
+    /// them. Otherwise they are bounded by the event counts: `edge_count` mask
+    /// tiles and one span per event. Both are then bounded by the tiles of the
+    /// path's tile box.
+    fn instance_bounds(&self, bucket: usize, counts: Option<TileCounts>, rows_are_closed: bool, edge_count: u32) -> InstanceBounds {
+        let events = &self.events[bucket];
+        let mut bounds = if let Some(c) = counts {
+            let mut spans = c.edge_tiles_before_gap + (c.tiles - c.edge_tiles);
+            if rows_are_closed {
+                // Each row's last tile was counted in the span bound above.
+                spans = spans.saturating_sub(c.rows);
+            }
+            InstanceBounds { mask_tiles: c.edge_tiles, spans }
+        } else {
+            InstanceBounds {
+                mask_tiles: edge_count,
+                spans: events.len() as u32,
+            }
+        };
+
+        if let Some(b) = self.path_tile_box {
+            // A row has at most one mask tile per column with edges, and at
+            // most one span per tile with events. If the row's windings sum
+            // to zero, the row's last tile has no span.
+            let span_columns = if rows_are_closed {
+                b.event_columns.saturating_sub(1)
+            } else {
+                b.event_columns
+            };
+            bounds.mask_tiles = bounds.mask_tiles.min(b.edge_columns * b.rows);
+            bounds.spans = bounds.spans.min(span_columns * b.rows);
+        }
+
+        bounds
+    }
+
+    /// Debug check of the bounds against the counts of the sorted events
+    /// (`TILING_CHECK_BOUNDS=1`). Panics if a bound is too small.
+    fn check_instance_bounds(&self, bucket: usize, rows_are_closed: bool, bounds: &InstanceBounds) {
+        let mut sorted = self.events[bucket].clone();
+        sorted.sort_unstable_by_key(|e| e.0 >> 32);
+        let c = count_tiles_sorted(&sorted);
+        let mut spans = c.edge_tiles_before_gap + (c.tiles - c.edge_tiles);
+        if rows_are_closed {
+            spans -= c.rows;
+        }
+        assert!(c.edge_tiles <= bounds.mask_tiles, "mask bound {} < {} edge tiles", bounds.mask_tiles, c.edge_tiles);
+        assert!(spans <= bounds.spans, "span bound {} < {} (gap bound)", bounds.spans, spans);
+        if let Some(b) = self.path_tile_box {
+            for e in &sorted {
+                let TilePoint { x, y, .. } = e.tile();
+                let (x, y) = (x as i32 - b.min_x, y as i32 - b.min_y);
+                let columns = if e.is_edge() { b.edge_columns } else { b.event_columns };
+                assert!(
+                    x >= 0 && y >= 0 && (x as u32) < columns && (y as u32) < b.rows,
+                    "event {e:?} outside of {b:?}",
+                );
+            }
+        }
+        CHECKED_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The columns and rows of tiles that the events of a path with this
+    /// bounding box can be in.
+    ///
+    /// Edges are in the tiles that the segments touch, clipped to the scissor
+    /// rect. Backdrops are in the tile to the right of a crossing, moved to
+    /// the scissor rect's first column if the crossing is left of it. The box
+    /// is grown by a pixel on each side to stay conservative with the
+    /// rounding of the transformed bounding box and of the flattening.
+    fn path_tile_box(&self, aabb: &SurfaceRect) -> PathTileBox {
+        let tiles = &self.scissor_tiles;
+        let tile = |v: f32| (v / TILE_SIZE_F32).floor() as i32;
+        let min_x = tile(aabb.min.x - 1.0).max(tiles.min.x);
+        let max_x = tile(aabb.max.x + 1.0);
+        let min_y = tile(aabb.min.y - 1.0).max(tiles.min.y);
+        let max_y = tile(aabb.max.y + 1.0).min(tiles.max.y - 1);
+        let count = |min: i32, max: i32| (max - min + 1).max(0) as u32;
+        PathTileBox {
+            min_x,
+            min_y,
+            edge_columns: count(min_x, max_x.min(tiles.max.x - 1)),
+            event_columns: count(min_x, (max_x + 1).min(tiles.max.x - 1)),
+            rows: count(min_y, max_y),
+        }
+    }
+
+    fn push_path_info(
+        &self,
+        options: &FillOptions,
+        pattern: &BuiltPattern,
+        paths: &mut GpuBufferWriter,
+    ) -> GpuBufferAddress {
         let mut encoded_fill_rule = match options.fill_rule {
             FillRule::EvenOdd => 0,
             FillRule::NonZero => 1,
@@ -196,7 +536,7 @@ impl Tiler {
             encoded_fill_rule |= 2;
         }
 
-        let path_index = output.paths.push(PathInfo {
+        paths.push(PathInfo {
             z_index: options.z_index,
             pattern_data: pattern.data,
             fill_rule: encoded_fill_rule,
@@ -208,15 +548,7 @@ impl Tiler {
                 self.scissor.max.x as u32,
                 self.scissor.max.y as u32,
             ],
-        }.encode());
-
-        self.generate_tiles(
-            options.fill_rule,
-            options.inverted,
-            path_index,
-            pattern,
-            output,
-        );
+        }.encode())
     }
 
     // Similar to tile_path_nested, except that it flattens curves into a buffer before
@@ -789,7 +1121,9 @@ impl Tiler {
                 continue;
             }
 
+            let timer = StepTimer::start(self.profile_steps);
             sort_events(events, &mut self.sort_buffer, &mut self.sort_counts);
+            timer.stop(self.profile_steps, &mut self.steps.sort);
             // Push a dummy backdrop out of view that will cause the current tile to be flushed
             // at the last iteration without having to replicate the logic out of the loop.
             events.push(Event::backdrop(0, u16::MAX, false));
@@ -1093,6 +1427,101 @@ impl Tiler {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct InstanceBounds {
+    mask_tiles: u32,
+    spans: u32,
+}
+
+fn check_bounds() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| std::env::var("TILING_CHECK_BOUNDS").is_ok())
+}
+
+pub(crate) static CHECKED_PATHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[derive(Copy, Clone, Debug)]
+struct PathTileBox {
+    min_x: i32,
+    min_y: i32,
+    edge_columns: u32,
+    event_columns: u32,
+    rows: u32,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct TileCounts {
+    /// Distinct tiles with events.
+    tiles: u32,
+    /// Distinct tiles with edges.
+    edge_tiles: u32,
+    /// Edge tiles whose right neighbor has no events.
+    edge_tiles_before_gap: u32,
+    /// Distinct rows with events.
+    rows: u32,
+}
+
+/// Count the distinct tiles of sorted events in a single pass.
+fn count_tiles_sorted(events: &[Event]) -> TileCounts {
+    let mut counts = TileCounts::default();
+    let mut i = 0;
+    let mut prev_row = usize::MAX;
+    while i < events.len() {
+        let tile = events[i].tile_key();
+        let mut has_edges = false;
+        while i < events.len() && events[i].tile_key() == tile {
+            has_edges |= events[i].is_edge();
+            i += 1;
+        }
+        counts.tiles += 1;
+        counts.edge_tiles += has_edges as u32;
+        let row = tile >> 10;
+        counts.rows += (row != prev_row) as u32;
+        prev_row = row;
+        if has_edges {
+            // Sorted in row-major order, so the right neighbor, if present,
+            // is the next tile.
+            let x = tile & 0x3FF;
+            let neighbor_has_events = x < 0x3FF && i < events.len() && events[i].tile_key() == tile + 1;
+            counts.edge_tiles_before_gap += !neighbor_has_events as u32;
+        }
+    }
+    counts
+}
+
+/// `count_tiles_sorted` for unsorted events, with a grid over the tile box
+/// of the events (min corner and size). Returns None if the box has many more
+/// tiles than there are events.
+fn count_tiles_unsorted(events: &[Event], min: (u32, u32), size: (u32, u32), grid: &mut Vec<u32>) -> Option<TileCounts> {
+    let (w, h) = size;
+    let num_tiles = (w * h) as usize;
+    if num_tiles > events.len() * 4 + 128 {
+        return None;
+    }
+    // Bit 0: the tile has events, bit 1: the tile has edges.
+    grid.clear();
+    grid.resize(num_tiles, 0);
+    for e in events {
+        let key = e.tile_key() as u32;
+        let (x, y) = ((key & 0x3FF) - min.0, (key >> 10) - min.1);
+        grid[(y * w + x) as usize] |= 1 | (e.is_edge() as u32) << 1;
+    }
+    let mut counts = TileCounts::default();
+    for row in grid.chunks_exact(w as usize) {
+        let mut row_has_events = false;
+        for (x, &t) in row.iter().enumerate() {
+            row_has_events |= t != 0;
+            counts.tiles += t & 1;
+            let has_edges = t >> 1;
+            counts.edge_tiles += has_edges;
+            let neighbor_has_events = row.get(x + 1).map_or(false, |&n| n != 0);
+            counts.edge_tiles_before_gap += has_edges & !neighbor_has_events as u32;
+        }
+        counts.rows += row_has_events as u32;
+    }
+    Some(counts)
+}
+
 /// Sort events by tile, with backdrops before edges within a tile.
 ///
 /// Paths usually touch few tiles compared to their number of events, so
@@ -1177,6 +1606,69 @@ impl Scan {
 /// plain integers groups them by tile with backdrops before edges. The
 /// payload takes part in the comparison, which is fine: the relative order
 /// of edges within a tile and of backdrops on the same tile does not matter.
+/// Write the events of a path into the compute input as 32-bit keys
+/// followed by the edges.
+///
+/// A key is `tile << 11 | is_edge << 10 | low`, with `tile` the 20-bit tile
+/// key, so that keys sort like the events. `low` is the winding code of a
+/// backdrop and, for an edge of a path sorted on the GPU, the index of the
+/// edge among the path's edges in binning order. Since such a path has at
+/// most `MAX_GPU_SORTED_EVENTS` events, the index fits in 10 bits.
+///
+/// Edges follow the keys: one per edge in binning order for paths sorted on
+/// the GPU, one per event (zero for backdrops) in the order of the keys for
+/// presorted paths. The keys of presorted paths are sorted, except for the
+/// paths of the global GPU sort (`global_sort.wgsl`), which sorts them and
+/// the edges in place. Returns the number of edge events.
+fn push_compute_events(
+    events: &[Event],
+    presorted: bool,
+    scratch: &mut Vec<u32>,
+    output: &mut ComputeTilingInput,
+) -> u32 {
+    debug_assert!(presorted || events.len() <= MAX_GPU_SORTED_EVENTS);
+    let n = events.len();
+    scratch.clear();
+    scratch.reserve(n * 2);
+    // Safety: the loops below write `n * 2` words or, for paths sorted on
+    // the GPU, the `n + edge_count` words that are read.
+    let keys = scratch.as_mut_ptr();
+    let edges = unsafe { keys.add(n) };
+    let mut edge_count = 0;
+    if presorted {
+        for (i, e) in events.iter().enumerate() {
+            let key = (e.0 >> 32) as u32;
+            let is_edge = key & 1;
+            let payload = e.0 as u32;
+            let edge_mask = is_edge.wrapping_neg();
+            unsafe {
+                *keys.add(i) = ((key >> 1) << 11) | (is_edge << 10) | (payload & !edge_mask);
+                *edges.add(i) = payload & edge_mask;
+            }
+            edge_count += is_edge as usize;
+        }
+    } else {
+        for (i, e) in events.iter().enumerate() {
+            let key = (e.0 >> 32) as u32;
+            let is_edge = key & 1;
+            let payload = e.0 as u32;
+            let edge_mask = is_edge.wrapping_neg();
+            let low = (payload & !edge_mask) | (edge_count as u32 & edge_mask);
+            unsafe {
+                *keys.add(i) = ((key >> 1) << 11) | (is_edge << 10) | low;
+                // Backdrops write past the edges and get overwritten.
+                *edges.add(edge_count) = payload;
+            }
+            edge_count += is_edge as usize;
+        }
+    }
+    unsafe { scratch.set_len(if presorted { 2 * n } else { n + edge_count }) };
+    output.push_words(scratch);
+    output.event_count += n as u32;
+
+    edge_count as u32
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Event(u64);
 
@@ -1199,6 +1691,18 @@ impl Event {
     fn backdrop(tx: u16, ty: u16, positive: bool) -> Self {
         let key = ((tx as u64) << 1) | ((ty as u64) << 11);
         Event((key << 32) | positive as u64)
+    }
+
+    /// A backdrop event that does not change the winding number. Only the
+    /// compute scan understands it.
+    fn row_start(tx: u16, ty: u16) -> Self {
+        let key = ((tx as u64) << 1) | ((ty as u64) << 11);
+        Event((key << 32) | 2)
+    }
+
+    /// The tile coordinates as a 20-bit key: x | y << 10.
+    fn tile_key(&self) -> usize {
+        ((self.0 >> 33) & 0xFFFFF) as usize
     }
 
     fn is_edge(&self) -> bool {
@@ -1621,3 +2125,43 @@ fn segment_02() {
     test_segment(point(330.918, -0.04), point(331.346, -0.85275))
 }
 */
+
+#[test]
+fn count_tiles_unsorted_matches_sorted() {
+    let mut seed: u32 = 0x1234567;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+
+    let mut grid = Vec::new();
+    for (range_x, range_y, len) in [(1, 1, 10), (3, 2, 30), (5, 5, 200), (8, 6, 20), (34, 3, 100)] {
+        let mut events = Vec::new();
+        for _ in 0..len {
+            let x = (990 + rand() % range_x) as u16;
+            let y = (50 + rand() % range_y) as u16;
+            events.push(if rand() % 4 == 0 {
+                Event::backdrop(x, y, rand() % 2 == 0)
+            } else {
+                Event::edge(x, y, rand().to_ne_bytes())
+            });
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for e in &events {
+            let t = e.tile();
+            x0 = x0.min(t.x as u32);
+            x1 = x1.max(t.x as u32);
+            y0 = y0.min(t.y as u32);
+            y1 = y1.max(t.y as u32);
+        }
+        let c = count_tiles_unsorted(&events, (x0, y0), (x1 - x0 + 1, y1 - y0 + 1), &mut grid).unwrap();
+        events.sort_unstable();
+        let e = count_tiles_sorted(&events);
+        assert_eq!(
+            (c.tiles, c.edge_tiles, c.edge_tiles_before_gap, c.rows),
+            (e.tiles, e.edge_tiles, e.edge_tiles_before_gap, e.rows),
+        );
+    }
+}

@@ -294,6 +294,10 @@ impl BuiltRenderPass {
         self.config
     }
 
+    pub fn kind(&self) -> PassKind {
+        self.kind
+    }
+
     pub fn surface_size(&self) -> SurfaceIntSize {
         self.size
     }
