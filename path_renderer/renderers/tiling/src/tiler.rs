@@ -436,8 +436,8 @@ impl Tiler {
 
         let mut src_tx = (from_i32_x >> LOCAL_COORD_BITS);
         let mut src_ty = (from_i32_y >> LOCAL_COORD_BITS);
-        let dst_tx = (to_i32_x >> LOCAL_COORD_BITS);
-        let dst_ty = (to_i32_y >> LOCAL_COORD_BITS);
+        let mut dst_tx = (to_i32_x >> LOCAL_COORD_BITS);
+        let mut dst_ty = (to_i32_y >> LOCAL_COORD_BITS);
 
         // Fast path for segments contained in a single tile (the vast
         // majority of flattened curve segments). No tile boundary is
@@ -468,6 +468,22 @@ impl Tiler {
             return;
         }
 
+        // Segments that cross tile boundaries are binned in a canonical
+        // orientation (top to bottom, then left to right) so that A->B and
+        // B->A produce exactly the same tile boundary intersections. The
+        // orientation of the emitted edges and the sign of the backdrops
+        // are flipped back using `reversed`.
+        let reversed = (from_i32_y, from_i32_x) > (to_i32_y, to_i32_x);
+        let flipped_edge;
+        let edge = if reversed {
+            std::mem::swap(&mut src_tx, &mut dst_tx);
+            std::mem::swap(&mut src_ty, &mut dst_ty);
+            flipped_edge = edge.flip();
+            &flipped_edge
+        } else {
+            edge
+        };
+
         // Leave some margin around this early scissor test so that
         // we keep track of the previous tile near the boundary of the
         // scissor rect.
@@ -484,7 +500,7 @@ impl Tiler {
             }
         }
 
-        if self.tile_segment_one_crossing(edge, src_tx, src_ty, dst_tx, dst_ty, min_x, max_x) {
+        if self.tile_segment_one_crossing(edge, src_tx, src_ty, dst_tx, dst_ty, min_x, max_x, reversed) {
             return;
         }
 
@@ -498,15 +514,15 @@ impl Tiler {
         let dx_dy = dx/dy;
         let dy_dx = 1.0 / dx_dy;
 
+        // In the canonical orientation the walk never goes up.
+        debug_assert!(dst_ty >= src_ty);
         let x_step = (dst_tx - src_tx).signum();
-        let y_step = (dst_ty - src_ty).signum();
         let h_tile_side = x_step.max(0);
-        let v_tile_side = y_step.max(0);
 
         let mut v_x0 = edge.from.x;
         let mut v_y0 = edge.from.y;
 
-        //println!("\ntile_segment {edge:?}, tiles {src_tx} {src_ty} -> {dst_tx} {dst_ty}, step {x_step} {y_step}");
+        //println!("\ntile_segment {edge:?}, tiles {src_tx} {src_ty} -> {dst_tx} {dst_ty}, step {x_step}");
 
         // x and y index of the current tile.
         let mut tx = src_tx;
@@ -520,7 +536,7 @@ impl Tiler {
                 v_x1 = edge.to.x;
                 h_dst_tx = dst_tx;
             } else {
-                v_y1 = (ty + v_tile_side) as f32 * TILE_SIZE_F32;
+                v_y1 = (ty + 1) as f32 * TILE_SIZE_F32;
                 // The min and max operations prevent limited arithmetic precision from
                 // allowing the computed vertex to fall on a tile outside of the expected
                 // range.
@@ -536,8 +552,8 @@ impl Tiler {
 
             // When moving to a different row of tiles, add backdrop events.
             if ty != src_ty {
-                let positive = ty > src_ty;
-                let row = ty + (!positive) as i32;
+                let positive = !reversed;
+                let row = ty;
                 if row >= self.scissor_tiles.min.y && row < self.scissor_tiles.max.y && tx + 1 < self.scissor_tiles.max.x {
                     //println!("    - backdrop {} {row}, positive:{positive}", (tx + 1).max(0));
                     self.events(row as usize).push(Event::backdrop((tx + 1).max(scissor_min_tx) as u16, row as u16, positive));
@@ -579,9 +595,10 @@ impl Tiler {
 
                         assert!(tx < self.scissor_tiles.max.x);
                         //println!("   - edge tile {tx} {ty}, step {x_step}, [{h_x0}, {h_y0}, {h_x1}, {h_y1}], offset {offset_x} {offset_y} local {:?}", [local_x0, local_y0, local_x1, local_y1]);
-                        events.push(Event::edge(
+                        events.push(Event::oriented_edge(
                             tx as u16, ty as u16,
-                            [local_x0, local_y0, local_x1, local_y1]
+                            [local_x0, local_y0, local_x1, local_y1],
+                            reversed,
                         ));
                     }
 
@@ -597,7 +614,7 @@ impl Tiler {
                         if !aux_occluded {
                             // The auxiliary edge runs along the left side of the tile
                             // between the crossing and the bottom of the tile.
-                            let (y0, y1) = if tx < src_tx {
+                            let (y0, y1) = if (tx < src_tx) ^ reversed {
                                 (local_y0, TILE_BOTTOM)
                             } else {
                                 (TILE_BOTTOM, local_y0)
@@ -630,7 +647,7 @@ impl Tiler {
             if ty == dst_ty {
                 break;
             }
-            ty += y_step;
+            ty += 1;
         }
     }
 
@@ -649,6 +666,7 @@ impl Tiler {
         src_tx: i32, src_ty: i32,
         dst_tx: i32, dst_ty: i32,
         min_x: f32, max_x: f32,
+        reversed: bool,
     ) -> bool {
         let tiles = &self.scissor_tiles;
         let visible_x = |tx: i32| tx >= tiles.min.x && tx < tiles.max.x;
@@ -678,33 +696,33 @@ impl Tiler {
 
             let offset_x = (src_tx * UNITS_PER_TILE) as f32;
             let events = &mut self.events[0];
-            events.push(Event::edge(src_tx as u16, ty as u16, [
+            events.push(Event::oriented_edge(src_tx as u16, ty as u16, [
                 encode_local_coord_f32(from.x * COORD_SCALE - offset_x),
                 encode_local_coord_f32(from.y * COORD_SCALE - offset_y),
                 encode_local_coord_f32(cx * COORD_SCALE - offset_x),
                 local_cy,
-            ]));
+            ], reversed));
 
             let offset_x = (dst_tx * UNITS_PER_TILE) as f32;
-            events.push(Event::edge(dst_tx as u16, ty as u16, [
+            events.push(Event::oriented_edge(dst_tx as u16, ty as u16, [
                 encode_local_coord_f32(cx * COORD_SCALE - offset_x),
                 local_cy,
                 encode_local_coord_f32(to.x * COORD_SCALE - offset_x),
                 encode_local_coord_f32(to.y * COORD_SCALE - offset_y),
-            ]));
+            ], reversed));
 
             // The auxiliary edge along the left side of the tile on the
             // right of the boundary, see the general case.
-            let (y0, y1) = if dst_tx < src_tx { (local_cy, TILE_BOTTOM) } else { (TILE_BOTTOM, local_cy) };
+            let (y0, y1) = if (dst_tx < src_tx) ^ reversed { (local_cy, TILE_BOTTOM) } else { (TILE_BOTTOM, local_cy) };
             events.push(Event::edge(dst_tx.max(src_tx) as u16, ty as u16, [0, y0, 0, y1]));
 
             return true;
         }
 
         if src_tx == dst_tx {
-            // Crossing a horizontal tile boundary.
-            let y_step = dst_ty - src_ty;
-            if (y_step != 1 && y_step != -1)
+            // Crossing a horizontal tile boundary. In the canonical
+            // orientation the segment goes down.
+            if dst_ty != src_ty + 1
                 || !visible_x(src_tx) || !visible_y(src_ty) || !visible_y(dst_ty)
             {
                 return false;
@@ -715,33 +733,31 @@ impl Tiler {
             let offset_x = (tx * UNITS_PER_TILE) as f32;
 
             // The crossing point.
-            let cy = (src_ty + y_step.max(0)) as f32 * TILE_SIZE_F32;
+            let cy = dst_ty as f32 * TILE_SIZE_F32;
             let cx = (from.x + dx_dy * (cy - from.y)).max(min_x).min(max_x);
             let local_cx = encode_local_coord_f32(cx * COORD_SCALE - offset_x);
 
             let offset_y = (src_ty * UNITS_PER_TILE) as f32;
             let events = &mut self.events[0];
-            events.push(Event::edge(tx as u16, src_ty as u16, [
+            events.push(Event::oriented_edge(tx as u16, src_ty as u16, [
                 encode_local_coord_f32(from.x * COORD_SCALE - offset_x),
                 encode_local_coord_f32(from.y * COORD_SCALE - offset_y),
                 local_cx,
                 encode_local_coord_f32(cy * COORD_SCALE - offset_y),
-            ]));
+            ], reversed));
 
             // The backdrop goes on the lower of the two rows.
-            let positive = y_step > 0;
-            let row = src_ty.max(dst_ty);
             if tx + 1 < tiles.max.x {
-                events.push(Event::backdrop((tx + 1).max(tiles.min.x) as u16, row as u16, positive));
+                events.push(Event::backdrop((tx + 1).max(tiles.min.x) as u16, dst_ty as u16, !reversed));
             }
 
             let offset_y = (dst_ty * UNITS_PER_TILE) as f32;
-            events.push(Event::edge(tx as u16, dst_ty as u16, [
+            events.push(Event::oriented_edge(tx as u16, dst_ty as u16, [
                 local_cx,
                 encode_local_coord_f32(cy * COORD_SCALE - offset_y),
                 encode_local_coord_f32(to.x * COORD_SCALE - offset_x),
                 encode_local_coord_f32(to.y * COORD_SCALE - offset_y),
-            ]));
+            ], reversed));
 
             return true;
         }
@@ -1167,6 +1183,16 @@ impl Event {
     fn edge(tx: u16, ty: u16, edge: [u8; 4]) -> Self {
         let key = 1 | ((tx as u64) << 1) | ((ty as u64) << 11);
         Event((key << 32) | u32::from_ne_bytes(edge) as u64)
+    }
+
+    /// An edge event from `[x0, y0, x1, y1]`, or from `[x1, y1, x0, y0]`
+    /// if `reversed` is true. Swapping the endpoints is a 16 bit rotation of
+    /// the payload, which avoids branching on `reversed`.
+    #[inline(always)]
+    fn oriented_edge(tx: u16, ty: u16, edge: [u8; 4], reversed: bool) -> Self {
+        let key = 1 | ((tx as u64) << 1) | ((ty as u64) << 11);
+        let payload = u32::from_ne_bytes(edge).rotate_left(16 * reversed as u32);
+        Event((key << 32) | payload as u64)
     }
 
     fn backdrop(tx: u16, ty: u16, positive: bool) -> Self {
