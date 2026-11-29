@@ -68,9 +68,9 @@ impl Default for ComputeTilingOptions {
 }
 
 const WG_SIZE: u32 = 128;
-/// The number of threads of a path is picked to process about this many
-/// events per thread (between 8 and `WG_SIZE` threads). Several small paths
-/// share a workgroup.
+/// Number of events processed per thread.
+/// It affects the number of threads assigned to each path (between 8 and `WG_SIZE` threads).
+/// Several small paths share a workgroup.
 const EVENTS_PER_THREAD: u32 = 4;
 
 /// The paths processed with the same number of threads.
