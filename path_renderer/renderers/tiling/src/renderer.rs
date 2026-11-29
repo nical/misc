@@ -1,5 +1,5 @@
 use core::batching::{BatchFlags, BatchId, BatchIndex, BatchList};
-use core::compute_pass::ComputePassContext;
+use core::compute_request::{ComputeRequest, RenderPassIndex};
 use core::render_pass::{BuiltRenderPass, PassKind, RenderCommandId, RenderCommands, RenderPassConfig, RenderPassContext, RendererId, ZIndex};
 use core::shading::{
     GeometryId, BlendMode, PrepareRenderPipelines, RenderPipelineIndex, RenderPipelineKey,
@@ -31,10 +31,6 @@ pub(crate) struct BatchInfo {
     /// buffer, if the batch's tiles are produced by the compute tiling.
     compute_batch: Option<u32>,
 }
-
-/// Index of the batch that `add_compute_tiling` records in compute passes.
-/// The render batches index into `TileRenderer::batches`.
-const COMPUTE_BATCH_INDEX: BatchIndex = BatchIndex::MAX;
 
 struct Draw {
     stream_id: Option<StreamId>,
@@ -112,19 +108,6 @@ impl TileRenderer {
 
     pub fn uses_compute_tiling(&self) -> bool {
         self.compute.is_some()
-    }
-
-    /// Run the compute tiling in a compute pass.
-    ///
-    /// With the compute tiling enabled, every frame that contains tiling
-    /// batches must call this, with a pass that runs before the render passes
-    /// that contain them (`prepare` panics otherwise). Does nothing when the
-    /// compute tiling is disabled.
-    pub fn add_compute_tiling(&mut self, ctx: &mut ComputePassContext) {
-        if self.compute.is_none() {
-            return;
-        }
-        ctx.batcher.find_or_add_batch(self.renderer_id, COMPUTE_BATCH_INDEX, &0);
     }
 
     pub fn fill_path<P: Into<FilledPath>>(
@@ -210,14 +193,10 @@ impl TileRenderer {
     /// With `parallel`, the batches are split into chunks of fills that the
     /// workers bin into their own inputs. The chunks are then appended in
     /// order, so the compute input is the same as when binning on one thread.
+    ///
+    /// The dispatches produce the instances of all of the frame's tiling
+    /// batches, so they are requested before the first pass that draws one.
     fn prepare_compute(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        let is_compute_batch = |b: &BatchId| b.renderer == self.renderer_id && b.index == COMPUTE_BATCH_INDEX;
-        assert!(
-            passes.iter().any(|p| p.kind() == PassKind::Compute && p.batches().iter().any(is_compute_batch)),
-            "tiling: the compute tiling is enabled but no compute pass contains it, see \
-             TileRenderer::add_compute_tiling",
-        );
-
         let mut path_store = self.resources.paths.begin_frame(ctx.staging_buffers.clone());
 
         let mut compute = self.compute.take().unwrap();
@@ -227,7 +206,8 @@ impl TileRenderer {
 
         // Render pass batches in drawing order, with the size of their target.
         let mut batch_ids = Vec::new();
-        for pass in passes {
+        let mut first_consumer: Option<RenderPassIndex> = None;
+        for (pass_index, pass) in passes.iter().enumerate() {
             if pass.kind() != PassKind::Render {
                 continue;
             }
@@ -236,8 +216,14 @@ impl TileRenderer {
             }
             let size = SurfaceIntRect::from_size(pass.surface_size());
             for batch_id in pass.batches().iter().filter(|batch| batch.renderer == self.renderer_id) {
+                first_consumer.get_or_insert(pass_index);
                 batch_ids.push((batch_id.index, size));
             }
+        }
+
+        if let Some(pass) = first_consumer {
+            let command = RenderCommandId::new(self.renderer_id, 0);
+            ctx.compute.request(ComputeRequest::new(command).before(pass));
         }
 
         self.path_transfer_ops.clear();
@@ -861,10 +847,6 @@ impl core::Renderer for TileRenderer {
 
     fn add_render_commands(&self, batch_id: BatchId, commands: &mut RenderCommands) {
         let mut cmd: RenderCommandId = batch_id.into();
-        if batch_id.index == COMPUTE_BATCH_INDEX {
-            commands.push(cmd);
-            return;
-        }
         if self.occlusion.gpu {
             let mut opaque_cmd = cmd;
             let mut masked_cmd = cmd;

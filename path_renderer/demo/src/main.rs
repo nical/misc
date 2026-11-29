@@ -1023,15 +1023,6 @@ impl App {
             transform,
         );
 
-        if self.renderers.tiling.uses_compute_tiling() {
-            // The compute tiling feeds the tiling batches of every render pass.
-            // Pushing its compute level after everything else has been recorded
-            // puts it at the top of the stack, so it runs first.
-            let mut compute_ctx = stack.push_compute();
-            self.renderers.tiling.add_compute_tiling(&mut compute_ctx);
-            stack.pop_compute().unwrap();
-        }
-
         let root_binding = stack.pop().unwrap().binding;
         let readback_binding = render_to_png.then_some((root_binding, root_task.target_rect));
 

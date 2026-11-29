@@ -6,6 +6,7 @@ pub use lyon::geom::euclid;
 
 pub mod render_pass;
 pub mod compute_pass;
+pub mod compute_request;
 pub mod gpu;
 pub mod batching;
 pub mod cache;
@@ -341,6 +342,8 @@ pub type PrepareWorkerContext<'a, 'b> = worker::Context<'a, (PrepareWorkerData<'
 /// Parameters for the renderering stage.
 pub struct PrepareContext<'a, 'b> {
     pub transforms: &'a Transforms,
+    /// Compute work to schedule among the frame's passes.
+    pub compute: &'a mut compute_request::ComputeRequests,
     pub workers: PrepareWorkerContext<'a, 'b>,
     pub staging_buffers: Arc<Mutex<StagingBufferPool>>,
 }

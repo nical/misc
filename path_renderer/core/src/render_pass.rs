@@ -348,6 +348,32 @@ impl Default for BuiltRenderPass {
     }
 }
 
+/// Encode compute commands in a compute pass of their own.
+pub(crate) fn encode_compute_commands(
+    ctx: &mut PassEncoderContext,
+    renderers: &[&mut dyn Renderer],
+    compute_commands: &[RenderCommandId],
+) {
+    let mut commands = RenderCommands::new();
+    for command in compute_commands {
+        commands.push(*command);
+    }
+    commands.end_render_pass();
+
+    let io = RenderPassIo {
+        label: Some("compute requests"),
+        ..RenderPassIo::default()
+    };
+    commands.render_pass(
+        ctx,
+        renderers,
+        PassKind::Compute,
+        SurfaceIntSize::zero(),
+        &io,
+        &RenderPassConfig::compute(),
+    );
+}
+
 #[test]
 fn surface_draw_config() {
     for msaa in [true, false] {
@@ -383,6 +409,18 @@ pub struct RenderCommandId {
     pub index: u32,
 
     pub scissor: Option<ScissorRect>,
+}
+
+impl RenderCommandId {
+    pub fn new(renderer: RendererId, index: u32) -> Self {
+        RenderCommandId {
+            renderer,
+            request_pre_pass: false,
+            flags: 0,
+            index,
+            scissor: None,
+        }
+    }
 }
 
 impl From<BatchId> for RenderCommandId {

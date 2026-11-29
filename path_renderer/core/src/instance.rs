@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use crate::allocator::ChunkPool;
 use crate::allocator::frame::WorkerAllocators;
 use crate::gpu::{GpuBuffer, GpuStreams, StagingBufferPool, UploadStats};
-use crate::render_pass::{BuiltRenderPass, PassEncoderContext};
+use crate::compute_request::ComputeRequests;
+use crate::render_pass::{encode_compute_commands, BuiltRenderPass, PassEncoderContext};
 use crate::resources::{Allocation, GpuResource, GpuResources, ResourceIndex, ResourceKey};
 use crate::shading::{RenderPipelineBuilder, RenderPipelines, Shaders};
 use crate::transfer::{Transfer, Transfers};
@@ -167,8 +168,10 @@ impl Instance {
             allocators: &frame.allocators[num_workers - 1],
         });
 
+        let mut compute_requests = ComputeRequests::new();
         let mut ctx = PrepareContext {
             transforms: &frame.transforms,
+            compute: &mut compute_requests,
             workers: self.workers.ctx_with(&mut worker_data[..]),
             staging_buffers: self.staging_buffers.clone(),
         };
@@ -180,6 +183,8 @@ impl Instance {
             stats.renderers[idx].prepare_time += ms(end - start);
             start = end;
         }
+
+        let mut compute_schedule = compute_requests.schedule(frame.passes.render_passes.len());
 
         let mut f32_buffer_ops = Vec::with_capacity(worker_data.len());
         let mut u32_buffer_ops = Vec::with_capacity(worker_data.len());
@@ -292,11 +297,16 @@ impl Instance {
             stats: &mut stats.renderers,
         };
 
+        let render_passes = &frame.passes.render_passes;
         for pass_id in &frame.passes.ordered_passes {
             match *pass_id {
                 PassId::Render(index) => {
-                    let pass = &frame.passes.render_passes[index as usize];
-                    pass.render(&mut ctx, renderers);
+                    let index = index as usize;
+                    let compute = compute_schedule.take_group(index);
+                    if !compute.is_empty() {
+                        encode_compute_commands(&mut ctx, renderers, compute_schedule.commands(compute));
+                    }
+                    render_passes[index].render(&mut ctx, renderers);
                 }
                 PassId::Transfer(index) => {
                     let pass = &mut frame.passes.transfer_passes[index as usize];
@@ -304,6 +314,11 @@ impl Instance {
                 }
             }
         }
+        let end = compute_schedule.take_group(render_passes.len());
+        if !end.is_empty() {
+            encode_compute_commands(&mut ctx, renderers, compute_schedule.commands(end));
+        }
+        debug_assert_eq!(compute_schedule.next_group_pass(), None);
 
         //self.gpu_profiler.end_query(encoder, profiler_query);
 
