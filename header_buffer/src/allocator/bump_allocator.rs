@@ -354,6 +354,11 @@ impl BumpAllocatorStorage {
         }
     }
 
+    /// The net number of live allocations made through this storage.
+    pub fn allocation_count(&self) -> i32 {
+        unsafe { self.inner().allocation_count() }
+    }
+
     /// Mutably access the underlying memory for stats, reset, etc.
     ///
     /// # Safety

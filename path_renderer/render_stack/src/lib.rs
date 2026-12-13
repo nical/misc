@@ -1,5 +1,6 @@
 #![allow(mismatched_lifetime_syntaxes)]
 
+use core::allocator::frame::FrameAllocator;
 use core::compute_pass::{ComputePassBuilder, ComputePassContext};
 use core::instance::{FrameResources, Passes};
 use core::render_pass::{BuiltRenderPass, RenderPassBuilder, RenderPassContext, ColorAttachment};
@@ -21,6 +22,7 @@ pub struct RenderStack {
     /// Render passes that were flushed before calling finish.
     built_render_passes: Vec<BuiltRenderPass>,
     bindings_namespace: BindingsNamespace,
+    frame_allocator: FrameAllocator,
 }
 
 impl RenderStack {
@@ -30,6 +32,18 @@ impl RenderStack {
     /// per texture kind. Kinds that are not listed use a 2048x2048 atlas with
     /// default allocator options.
     pub fn new(namespace: BindingsNamespace, allocations: &[AllocationParameters]) -> Self {
+        Self::with_fallback_allocator(namespace, allocations)
+    }
+
+    pub fn with_fallback_allocator(namespace: BindingsNamespace, allocations: &[AllocationParameters]) -> Self {
+        Self::with_allocator(namespace, allocations, FrameAllocator::fallback())
+    }
+
+    pub fn with_allocator(
+        namespace: BindingsNamespace,
+        allocations: &[AllocationParameters],
+        frame_allocator: FrameAllocator,
+    ) -> Self {
         let mut levels = Vec::with_capacity(8);
         // Push a dummy root level so that the current level
         // always points to a valid index.
@@ -42,6 +56,7 @@ impl RenderStack {
             current: 0,
             built_render_passes: Vec::with_capacity(16),
             bindings_namespace: namespace,
+            frame_allocator,
         }
     }
 
@@ -271,7 +286,7 @@ impl RenderStack {
             target_rect: rect,
             gpu_address: RenderTaskAdress::NONE,
         };
-        let mut pass = RenderPassBuilder::new();
+        let mut pass = RenderPassBuilder::new_with_allocator(self.frame_allocator.clone());
         pass.begin(&target, config);
 
         StackLevel::Render(RenderLevel {
@@ -359,7 +374,7 @@ impl RenderStack {
         }
 
         if lvl >= self.levels.len() {
-            let mut pass = ComputePassBuilder::new();
+            let mut pass = ComputePassBuilder::new_with_allocator(self.frame_allocator.clone());
             pass.begin();
             self.levels.push(StackLevel::Compute(ComputeLevel {
                 pass,
@@ -785,7 +800,7 @@ mod tests {
     fn basic_stack() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         assert_eq!(stack.current_render_task(), None);
 
@@ -832,7 +847,7 @@ mod tests {
     fn pop_after_skipping_levels() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         // Level 1.
         let root_task = push_root(&mut stack, &mut f32_buffer);
@@ -866,7 +881,7 @@ mod tests {
     fn shared_textures() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         // Level 1 renders into the root binding.
         push_root(&mut stack, &mut f32_buffer);
@@ -903,7 +918,7 @@ mod tests {
     fn flush_full_atlas() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -938,7 +953,7 @@ mod tests {
     fn flush_keeps_current_level() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -979,7 +994,7 @@ mod tests {
             large_size_threshold: 128,
             ..AllocationParameters::new(COLOR, SurfaceIntSize::new(256, 256))
         }];
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &config);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &config);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -1012,7 +1027,7 @@ mod tests {
             alignment: SurfaceIntSize::new(16, 16),
             ..AllocationParameters::new(COLOR, SurfaceIntSize::new(250, 250))
         }];
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &config);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &config);
 
         // 250 rounds up to 256, so the atlas has to grow to fit.
         stack.push(&mut f32_buffer, &params(COLOR, 250, 250));
@@ -1028,7 +1043,7 @@ mod tests {
         let mut f32_buffer = buffer.write();
 
         let config = [AllocationParameters::new(COLOR, SurfaceIntSize::new(256, 256))];
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &config);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &config);
 
         // The task is larger than the configured atlas size, so the atlas grows.
         stack.push(&mut f32_buffer, &params(COLOR, 300, 300));
@@ -1049,7 +1064,7 @@ mod tests {
     fn default_allocations() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         stack.push(&mut f32_buffer, &params(COLOR, 10, 10));
 
@@ -1063,7 +1078,7 @@ mod tests {
     fn push_into_external_atlas() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         let cache_binding = BindingsId::new(BindingsNamespace::testing(1), 1);
         let cache_target = ExternalTarget {
@@ -1132,7 +1147,7 @@ mod tests {
     fn pooled_load_ops() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -1164,7 +1179,7 @@ mod tests {
     fn transient_attachments() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 
@@ -1199,7 +1214,7 @@ mod tests {
     fn shared_textures_across_configs() {
         let buffer = gpu_buffer();
         let mut f32_buffer = buffer.write();
-        let mut stack = RenderStack::new(BindingsNamespace::testing(0), &[]);
+        let mut stack = RenderStack::with_fallback_allocator(BindingsNamespace::testing(0), &[]);
 
         push_root(&mut stack, &mut f32_buffer);
 

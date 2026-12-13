@@ -13,6 +13,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use core::allocator::frame::FrameAllocatorStorage;
+use core::allocator::ChunkPool;
 use core::gpu::{GpuBufferDescriptor, GpuBufferResources, StagingBufferPool};
 use core::path::Path;
 use core::pattern::BuiltPattern;
@@ -196,12 +198,17 @@ fn main() {
     };
     let config = RenderPassConfig::default().with_depth(true);
 
-    let mut builder = RenderPassBuilder::new();
-    let mut previous_pass = None;
+    let chunk_pool = ChunkPool::new();
+    // Keep the previous frame's built pass and allocator storage alive until
+    // the start of the next frame, then drop them outside the timed section.
+    let mut previous_frame: Option<(BuiltRenderPass, FrameAllocatorStorage)> = None;
 
     for frame in 0..options.warmup {
-        drop(previous_pass.take());
+        drop(previous_frame.take());
         scene.begin_frame();
+
+        let allocator = FrameAllocatorStorage::new(chunk_pool.clone());
+        let mut builder = RenderPassBuilder::new_with_allocator(allocator.allocator());
         let (_, pass) = run_frame(
             &mut builder,
             &scene,
@@ -210,16 +217,18 @@ fn main() {
             options.items,
             frame as u32,
         );
-        previous_pass = Some(pass);
+        previous_frame = Some((pass, allocator));
     }
 
     let mut frame_times = Vec::with_capacity(options.frames);
     let mut batches = 0;
     let total_start = Instant::now();
     for frame in 0..options.frames {
-        // Drop the previous frame's batch storage outside the timed section.
-        drop(previous_pass.take());
+        drop(previous_frame.take());
         scene.begin_frame();
+
+        let allocator = FrameAllocatorStorage::new(chunk_pool.clone());
+        let mut builder = RenderPassBuilder::new_with_allocator(allocator.allocator());
 
         let start = Instant::now();
         let (batch_count, pass) = run_frame(
@@ -231,11 +240,11 @@ fn main() {
             (options.warmup + frame) as u32,
         );
         frame_times.push(start.elapsed());
-        previous_pass = Some(pass);
+        previous_frame = Some((pass, allocator));
         batches += batch_count;
     }
     let total = total_start.elapsed();
-    drop(previous_pass.take());
+    drop(previous_frame.take());
 
     frame_times.sort_unstable();
     let mean = total / options.frames as u32;

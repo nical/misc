@@ -85,7 +85,7 @@ impl ChunkPool {
     /// No header is written; the caller is responsible for initialising the memory.
     ///
     /// Returns `(ptr, actual_size)`.
-    pub(crate) fn allocate_raw(&self, min_size: usize) -> Result<(NonNull<u8>, usize), AllocError> {
+    pub fn allocate_raw(&self, min_size: usize) -> Result<(NonNull<u8>, usize), AllocError> {
         let size = min_size.max(self.chunk_size);
         if size == self.chunk_size {
             let mut inner = self.inner.lock().unwrap();
@@ -107,7 +107,7 @@ impl ChunkPool {
     /// # Safety
     ///
     /// `ptr` must have been obtained via `allocate_raw` and must no longer be in use.
-    pub(crate) unsafe fn recycle_raw(&self, ptr: NonNull<u8>, size: usize) {
+    pub unsafe fn recycle_raw(&self, ptr: NonNull<u8>, size: usize) {
         if size != self.chunk_size {
             let layout = Layout::from_size_align(size, CHUNK_ALIGNMENT).unwrap();
             unsafe { Global.deallocate(ptr.cast(), layout); }

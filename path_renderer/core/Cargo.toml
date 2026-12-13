@@ -20,7 +20,6 @@ rayon = "1.10.0"
 # Temporarily disabled due to wgpu 28 incompatibility - needs version compatible with wgpu 28
 # wgpu-profiler = "0.25.0"
 wgpu-profiler = { git = "https://github.com/nical/wgpu-profiler", branch="wgpu-28" }
-allocator-api2 = "0.3.0"
 header_buffer = { path = "../../header_buffer" }
 
 [profile.release]

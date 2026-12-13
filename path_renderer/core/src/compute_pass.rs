@@ -1,5 +1,6 @@
 use crate::units::*;
 use crate::render_pass::{BuiltRenderPass, RenderPassConfig, RenderPassIo, PassKind};
+use crate::allocator::frame::FrameAllocator;
 use crate::batching::{BatchStore, ComputeBatcher};
 
 
@@ -16,9 +17,13 @@ pub struct ComputePassBuilder {
 
 impl ComputePassBuilder {
     pub fn new() -> Self {
+        Self::new_with_allocator(FrameAllocator::fallback())
+    }
+
+    pub fn new_with_allocator(allocator: FrameAllocator) -> Self {
         ComputePassBuilder {
             batcher: ComputeBatcher::new(),
-            batch_store: BatchStore::new(),
+            batch_store: BatchStore::new(allocator),
         }
     }
 

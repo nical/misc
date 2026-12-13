@@ -256,7 +256,7 @@ impl<R: Renderers> SinglePassReftest<R> {
 
         // Build render passes
 
-        let mut pass_builder = RenderPassBuilder::new();
+        let mut pass_builder = RenderPassBuilder::new_with_allocator(frame.bump_allocator());
 
         let key = ResourceKey::texture(
             TextureKind::color()

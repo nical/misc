@@ -112,7 +112,7 @@ impl RenderGraph {
     pub(crate) fn add_built_render_pass(&mut self, node: NodeId, pass: BuiltRenderPass) {
         let index = node.0 as usize;
         while self.built_render_passes.len() <= index {
-            self.built_render_passes.push(BuiltRenderPass::empty());
+            self.built_render_passes.push(BuiltRenderPass::with_fallback_allocator());
         }
 
         self.built_render_passes[index] = pass;
@@ -476,7 +476,7 @@ pub fn schedule_graph(
 
                 // TODO: We only consider the case where we don't have built
                 // render passes for testing purposes.
-                let mut built_pass = BuiltRenderPass::default();
+                let mut built_pass = BuiltRenderPass::with_fallback_allocator();
                 if graph.built_render_passes.len() > 0 {
                     std::mem::swap(
                         &mut built_pass,

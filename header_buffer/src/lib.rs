@@ -3,7 +3,7 @@
 extern crate alloc as alloc_crate;
 
 pub mod alloc {
-    pub use allocator_api2::alloc::{AllocError, Allocator, Global};
+    pub use std::alloc::{AllocError, Allocator, Global};
 }
 
 pub mod allocator;

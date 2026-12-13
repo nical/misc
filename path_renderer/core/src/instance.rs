@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::allocator::ChunkPool;
-use crate::allocator::frame::WorkerAllocators;
+use crate::allocator::frame::{FrameAllocator, FrameAllocatorStorage, WorkerAllocators};
 use crate::gpu::{GpuBuffer, GpuStreams, StagingBufferPool, UploadStats};
 use crate::compute_request::ComputeRequests;
 use crate::render_pass::{encode_compute_commands, BuiltRenderPass, PassEncoderContext};
@@ -127,6 +127,7 @@ impl Instance {
                 .begin_frame(self.staging_buffers.clone()),
             transforms: Transforms::new(),
             passes: Passes::new(),
+            bump_allocator: FrameAllocatorStorage::new(self.chunks.clone()),
             resources: FrameResources::new(num_namespaces),
             allocators,
             index,
@@ -401,6 +402,8 @@ pub struct Frame {
     pub instances: GpuStreams,
     pub transforms: Transforms,
     pub passes: Passes,
+    /// Must be dropped after `passes`.
+    bump_allocator: FrameAllocatorStorage,
     pub resources: FrameResources,
     allocators: Vec<WorkerAllocators>,
     index: u32,
@@ -409,6 +412,10 @@ pub struct Frame {
 impl Frame {
     pub fn index(&self) -> u32 {
         self.index
+    }
+
+    pub fn bump_allocator(&self) -> FrameAllocator {
+        self.bump_allocator.allocator()
     }
 }
 

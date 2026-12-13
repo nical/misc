@@ -3,6 +3,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 
+use crate::allocator::frame::{FrameAllocator, FrameBox, FrameVec};
 use crate::render_pass::{BuiltRenderPass, RenderPassContext};
 use crate::compute_pass::ComputePassContext;
 use crate::render_task::{RenderTaskAdress, RenderTask};
@@ -495,7 +496,7 @@ impl Batcher {
 
 #[repr(transparent)]
 pub struct BatchRef<'l, T, I> {
-    inner: &'l mut (Vec<T>, RenderPassConfig, I),
+    inner: &'l mut (FrameVec<T>, RenderPassConfig, I),
 }
 
 impl <'l, T, I> BatchRef<'l, T, I> {
@@ -517,16 +518,17 @@ impl <'l, T, I> BatchRef<'l, T, I> {
 
 /// A helper class for storing batches in a renderer.
 pub struct BatchList<T, I> {
-    // TODO: try something more efficient than Vec<Vec<T>>
-    batches: Vec<(Vec<T>, RenderPassConfig, I)>,
+    batches: FrameVec<(FrameVec<T>, RenderPassConfig, I)>,
     renderer: RendererId,
+    allocator: FrameAllocator,
 }
 
 impl<T, I> BatchList<T, I> {
-    pub fn new(renderer: RendererId) -> Self {
+    pub fn new(renderer: RendererId, allocator: FrameAllocator) -> Self {
         BatchList {
-            batches: Vec::new(),
+            batches: FrameVec::new_in(allocator.clone()),
             renderer,
+            allocator,
         }
     }
 
@@ -562,7 +564,11 @@ impl<T, I> BatchList<T, I> {
             batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key, aabb, flags);
 
         if batch_index == new_batch_index {
-            self.batches.push((Vec::with_capacity(32), config, or_add()));
+            self.batches.push((
+                FrameVec::with_capacity_in(32, self.allocator.clone()),
+                config,
+                or_add(),
+            ));
         }
 
         let b = &mut self.batches[batch_index as usize];
@@ -582,7 +588,11 @@ impl<T, I> BatchList<T, I> {
             batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key);
 
         if batch_index == new_batch_index {
-            self.batches.push((Vec::with_capacity(32), RenderPassConfig::compute(), or_add()));
+            self.batches.push((
+                FrameVec::with_capacity_in(32, self.allocator.clone()),
+                RenderPassConfig::compute(),
+                or_add(),
+            ));
         }
 
         let b = &mut self.batches[batch_index as usize];
@@ -595,16 +605,21 @@ impl<T, I> BatchList<T, I> {
         (&b.0, &b.1, &b.2)
     }
 
-    pub fn get_mut(&mut self, index: BatchIndex) -> (&mut Vec<T>, &RenderPassConfig, &mut I) {
+    pub fn get_mut(
+        &mut self,
+        index: BatchIndex,
+    ) -> (&mut FrameVec<T>, &RenderPassConfig, &mut I) {
         let b = &mut self.batches[index as usize];
         (&mut b.0, &b.1, &mut b.2)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Vec<T>, &RenderPassConfig, &I)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&FrameVec<T>, &RenderPassConfig, &I)> {
         self.batches.iter().map(|b| (&b.0, &b.1, &b.2))
     }
 
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&mut Vec<T>, &RenderPassConfig, &mut I)> {
+    pub fn iter_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut FrameVec<T>, &RenderPassConfig, &mut I)> {
         self.batches.iter_mut().map(|b| (&mut b.0, &b.1, &mut b.2))
     }
 
@@ -653,8 +668,9 @@ impl<T, I> BatchList<T, I> {
 
     pub fn take(&mut self) -> Self {
         BatchList {
-            batches: std::mem::take(&mut self.batches),
+            batches: std::mem::replace(&mut self.batches, FrameVec::new_in(self.allocator.clone())),
             renderer: self.renderer,
+            allocator: self.allocator.clone(),
         }
     }
 }
@@ -665,12 +681,16 @@ impl<T, I> BatchList<T, I> {
 /// here until the pass is encoded. Parallel pass builders each have their own
 /// store and therefore never touch each other's lists.
 pub struct BatchStore {
-    lists: Vec<Option<Box<dyn Any + Send>>>,
+    lists: FrameVec<Option<FrameBox<dyn Any + Send>>>,
+    allocator: FrameAllocator,
 }
 
 impl BatchStore {
-    pub fn new() -> Self {
-        BatchStore { lists: Vec::new() }
+    pub fn new(allocator: FrameAllocator) -> Self {
+        BatchStore {
+            lists: FrameVec::new_in(allocator.clone()),
+            allocator,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -681,11 +701,7 @@ impl BatchStore {
         self.lists.iter().all(|list| list.is_none())
     }
 
-    fn get_or_create<T, I>(
-        &mut self,
-        renderer: RendererId,
-        create: impl FnOnce() -> BatchList<T, I>,
-    ) -> &mut BatchList<T, I>
+    fn get_or_create<T, I>(&mut self, renderer: RendererId) -> &mut BatchList<T, I>
     where
         T: 'static + Send,
         I: 'static + Send,
@@ -697,7 +713,13 @@ impl BatchStore {
 
         let slot = &mut self.lists[index];
         if slot.is_none() {
-            *slot = Some(Box::new(create()));
+            let allocator = self.allocator.clone();
+            let list = FrameBox::new_in(
+                BatchList::<T, I>::new(renderer, allocator.clone()),
+                allocator,
+            );
+            let list: FrameBox<dyn Any + Send> = list;
+            *slot = Some(list);
         }
 
         slot.as_mut()
@@ -731,7 +753,7 @@ impl BatchStore {
 
 impl Default for BatchStore {
     fn default() -> Self {
-        Self::new()
+        Self::new(FrameAllocator::fallback())
     }
 }
 
@@ -779,7 +801,7 @@ impl<T, I> BatchHandle<T, I> {
     {
         let RenderPassContext { batcher, batch_store, config, .. } = ctx;
         batch_store
-            .get_or_create(self.renderer, || BatchList::new(self.renderer))
+            .get_or_create(self.renderer)
             .add(batcher, *config, batch_key, aabb, flags, or_add, then);
     }
 
@@ -796,7 +818,7 @@ impl<T, I> BatchHandle<T, I> {
     {
         let ComputePassContext { batcher, batch_store } = ctx;
         batch_store
-            .get_or_create(self.renderer, || BatchList::new(self.renderer))
+            .get_or_create(self.renderer)
             .add_compute(batcher, batch_key, or_add, then);
     }
 
@@ -821,7 +843,7 @@ impl<T, I> BatchHandle<T, I> {
         &self,
         store: &'a mut BatchStore,
         index: BatchIndex,
-    ) -> (&'a mut Vec<T>, &'a RenderPassConfig, &'a mut I)
+    ) -> (&'a mut FrameVec<T>, &'a RenderPassConfig, &'a mut I)
     where
         T: 'static + Send,
         I: 'static + Send,
@@ -835,7 +857,7 @@ impl<T, I> BatchHandle<T, I> {
     pub fn iter<'a>(
         &self,
         store: &'a BatchStore,
-    ) -> impl Iterator<Item = (&'a Vec<T>, &'a RenderPassConfig, &'a I)> + 'a
+    ) -> impl Iterator<Item = (&'a FrameVec<T>, &'a RenderPassConfig, &'a I)> + 'a
     where
         T: 'static + Send,
         I: 'static + Send,
@@ -849,7 +871,7 @@ impl<T, I> BatchHandle<T, I> {
     pub fn iter_mut<'a>(
         &self,
         store: &'a mut BatchStore,
-    ) -> impl Iterator<Item = (&'a mut Vec<T>, &'a RenderPassConfig, &'a mut I)> + 'a
+    ) -> impl Iterator<Item = (&'a mut FrameVec<T>, &'a RenderPassConfig, &'a mut I)> + 'a
     where
         T: 'static + Send,
         I: 'static + Send,
@@ -1052,12 +1074,16 @@ fn run_batcher(items: &[(BatchKey, Rect)]) -> Vec<BatchIndex> {
 
 #[test]
 fn batch_stores_are_isolated_per_pass() {
-    let mut a = BatchStore::new();
-    let mut b = BatchStore::new();
+    let allocator = FrameAllocator::fallback();
+    let mut a = BatchStore::new(allocator.clone());
+    let b = BatchStore::new(allocator.clone());
+    let mut items = FrameVec::new_in(allocator);
 
-    a.get_or_create(0, || BatchList::<u32, u32>::new(0))
+    items.push(1);
+    items.push(2);
+    a.get_or_create::<u32, u32>(0)
         .batches
-        .push((vec![1, 2], RenderPassConfig::default(), 3));
+        .push((items, RenderPassConfig::default(), 3));
 
     assert_eq!(a.get::<u32, u32>(0).unwrap().get(0).0, &[1, 2]);
     assert!(b.get::<u32, u32>(0).is_none());

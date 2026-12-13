@@ -1,5 +1,6 @@
 use wgpu_profiler::GpuProfiler;
 
+use crate::allocator::frame::FrameAllocator;
 use crate::batching::{BatchId, BatchStore, Batcher, ScissorRect};
 use crate::render_task::{RenderTaskAdress, RenderTask};
 use crate::resources::GpuResources;
@@ -184,12 +185,20 @@ pub struct RenderPassBuilder {
 
 impl RenderPassBuilder {
     pub fn new() -> Self {
+        Self::with_fallback_allocator()
+    }
+
+    pub fn with_fallback_allocator() -> Self {
+        Self::new_with_allocator(FrameAllocator::fallback())
+    }
+
+    pub fn new_with_allocator(allocator: FrameAllocator) -> Self {
         RenderPassBuilder {
             z_indices: ZIndices::default(),
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),
             batcher: Batcher::new(),
-            batch_store: BatchStore::new(),
+            batch_store: BatchStore::new(allocator),
             render_task: RenderTaskAdress::NONE,
         }
     }
@@ -283,10 +292,10 @@ pub struct BuiltRenderPass {
 }
 
 impl BuiltRenderPass {
-    pub fn empty() -> Self {
+    pub fn with_fallback_allocator() -> Self {
         BuiltRenderPass {
             batches: Vec::new(),
-            batch_store: BatchStore::new(),
+            batch_store: BatchStore::new(FrameAllocator::fallback()),
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),
             io: RenderPassIo::default(),
@@ -371,12 +380,6 @@ impl BuiltRenderPass {
 
     pub fn set_depth_stencil_attachment(&mut self, attachment: Option<BindingsId>) {
         self.io.depth_stencil_attachment = attachment;
-    }
-}
-
-impl Default for BuiltRenderPass {
-    fn default() -> Self {
-        Self::empty()
     }
 }
 
