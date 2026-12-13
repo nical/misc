@@ -1,5 +1,6 @@
 use core::render_task::RenderTaskAdress;
 use core::{bytemuck, wgpu, BindingsId, PrepareContext};
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId, ZIndex};
 use core::gpu::GpuBufferWriter;
@@ -92,7 +93,7 @@ pub struct WpfMeshRenderer {
     builder: PathBuilder,
 
     batches: BatchHandle<Fill, BatchInfo>,
-    draws: Vec<Draw>,
+    draws: FrameVec<Draw>,
     geometry: GeometryId,
 }
 
@@ -105,7 +106,7 @@ impl WpfMeshRenderer {
             renderer_id,
             builder: PathBuilder::new(),
 
-            draws: Vec::new(),
+            draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(renderer_id),
             geometry,
         }
@@ -163,6 +164,7 @@ impl WpfMeshRenderer {
             return;
         }
 
+        self.draws = FrameVec::new_in(ctx.allocator.clone());
         let transforms = &ctx.transforms;
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
@@ -296,6 +298,10 @@ impl core::Renderer for WpfMeshRenderer {
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         self.prepare_impl(ctx, passes);
+    }
+
+    fn end_frame(&mut self) {
+        self.draws = FrameVec::new_in(FrameAllocator::fallback());
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
