@@ -1,4 +1,5 @@
 use crate::resources::Instance;
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::geom::{CubicBezierSegment, QuadraticBezierSegment};
 use core::gpu::{GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, TransferOps, UploadStats};
@@ -36,7 +37,7 @@ struct Fill {
 struct Band {
     min_x: f32,
     max_x: f32,
-    indices: Vec<u16>,
+    indices: FrameVec<u16>,
 }
 
 pub struct BandsBuilder {
@@ -45,7 +46,8 @@ pub struct BandsBuilder {
     // then copied over to the gpu buffer. Band indices store offsets
     // relative to the start of the current path's edges; they are
     // adjusted to absolute texture positions in end_path.
-    edges: Vec<[f32; 4]>,
+    edges: FrameVec<[f32; 4]>,
+    allocator: FrameAllocator,
 
     viewport: SurfaceIntRect,
     scissor: SurfaceRect,
@@ -56,7 +58,8 @@ impl BandsBuilder {
     pub fn new() -> Self {
         BandsBuilder {
             bands: Vec::new(),
-            edges: Vec::new(),
+            edges: FrameVec::new_in(FrameAllocator::fallback()),
+            allocator: FrameAllocator::fallback(),
             viewport: SurfaceIntRect::zero(),
             scissor: SurfaceRect::zero(),
             min_band_y: f32::MAX,
@@ -68,6 +71,18 @@ impl BandsBuilder {
             band.indices.clear();
         }
         self.edges.clear();
+    }
+
+    pub fn begin_frame_in(&mut self, allocator: FrameAllocator) {
+        self.allocator = allocator;
+        self.edges = FrameVec::new_in(self.allocator.clone());
+        for band in &mut self.bands {
+            band.indices = FrameVec::new_in(self.allocator.clone());
+        }
+    }
+
+    fn end_frame(&mut self) {
+        self.begin_frame_in(FrameAllocator::fallback());
     }
 
     pub fn begin_target(&mut self, mut viewport: SurfaceIntRect) {
@@ -97,7 +112,7 @@ impl BandsBuilder {
         let n_bands = ((self.scissor.max.y / BAND_HEIGHT).ceil() - (self.scissor.min.y / BAND_HEIGHT).floor()) as usize + 1;
         while self.bands.len() < n_bands {
             self.bands.push(Band {
-                indices: Vec::new(),
+                indices: FrameVec::new_in(self.allocator.clone()),
                 min_x: f32::MAX,
                 max_x: f32::MIN,
             });
@@ -221,8 +236,8 @@ pub struct BandsRenderer {
 
     pub(crate) curve_store: GpuBufferResources,
     pub(crate) index_store: GpuBufferResources,
-    pub(crate) curve_transfer_ops: Vec<TransferOps>,
-    pub(crate) index_transfer_ops: Vec<TransferOps>,
+    pub(crate) curve_transfer_ops: FrameVec<TransferOps>,
+    pub(crate) index_transfer_ops: FrameVec<TransferOps>,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) bind_group_layout: BindGroupLayoutId,
     curve_epoch: u32,
@@ -248,8 +263,8 @@ impl BandsRenderer {
             builder: BandsBuilder::new(),
             curve_store,
             index_store,
-            curve_transfer_ops: Vec::new(),
-            index_transfer_ops: Vec::new(),
+            curve_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
+            index_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
             bind_group,
             bind_group_layout,
             curve_epoch,
@@ -413,6 +428,9 @@ impl core::Renderer for BandsRenderer {
             return;
         }
 
+        self.builder.begin_frame_in(ctx.allocator.clone());
+        self.curve_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
+        self.index_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
         let stream = worker_data.instances.next_stream_id();
@@ -462,13 +480,20 @@ impl core::Renderer for BandsRenderer {
         drop(curve_writer);
         drop(index_writer);
         if has_curve_data {
-            self.curve_transfer_ops = vec![curve_store.finish()];
-            self.index_transfer_ops = vec![index_store.finish()];
+            self.curve_transfer_ops.push(curve_store.finish());
+            self.index_transfer_ops.push(index_store.finish());
         }
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
         self.upload(ctx)
+    }
+
+    fn end_frame(&mut self) {
+        let allocator = FrameAllocator::fallback();
+        self.curve_transfer_ops = FrameVec::new_in(allocator.clone());
+        self.index_transfer_ops = FrameVec::new_in(allocator);
+        self.builder.end_frame();
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
