@@ -23,7 +23,7 @@ use core::units::{
 use core::wgpu::util::DeviceExt;
 use core::{BindingResolver, Color};
 use core::{BindingsId, BindingsNamespace, RenderPassConfig, SurfaceKind};
-use core::{Renderer, Sides, Vector};
+use core::{Brush, Sides, Vector};
 use debug_overlay::wgpu::{Renderer as OverlayRenderer, RendererOptions as OverlayOptions};
 use debug_overlay::{Column, Counters, Graphs, Orientation, Overlay, Table};
 use pattern_corner::RoundedCornerRenderer;
@@ -31,21 +31,21 @@ use render_stack::{ExternalTarget, LoadOp, RenderStack, StackLevelParams};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 //use core::lyon::path::traits::PathBuilder;
-use rectangles::{RectangleRenderer, Rectangles};
-use compute_fill::{ComputeFill, ComputeFillRenderer};
+use rectangles::{RectangleBrush, Rectangles};
+use compute_fill::{ComputeFill, ComputeFillBrush};
 //use stats::{StatsRenderer, StatsRendererOptions, Overlay};
 //use stats::views::{Column, Counter, Layout, Style};
-use bands::{Bands, BandsOptions, BandsRenderer};
-use msaa_stroke::{MsaaStroke, MsaaStrokeRenderer};
-use slug::{Slug, SlugRenderer};
+use bands::{Bands, BandsOptions, BandsBrush};
+use msaa_stroke::{MsaaStroke, MsaaStrokeBrush};
+use slug::{Slug, SlugBrush};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stencil::{StencilAndCover, StencilAndCoverRenderer};
-use tess::{MeshRenderer, Tessellation};
-use tiling::{AaMode, Occlusion, TileRenderer, Tiling, TilingOptions};
-use vger::{Vger, VgerRenderer};
+use stencil::{StencilAndCover, StencilAndCoverBrush};
+use tess::{MeshBrush, Tessellation};
+use tiling::{AaMode, Occlusion, TileBrush, Tiling, TilingOptions};
+use vger::{Vger, VgerBrush};
 use winit::dpi::PhysicalSize;
-use wpf::{Wpf, WpfMeshRenderer};
+use wpf::{Wpf, WpfMeshBrush};
 //use tiling::*;
 
 use pattern_checkerboard::{Checkerboard, CheckerboardRenderer};
@@ -93,21 +93,21 @@ const STROKE_RENDERER_STRINGS: &[&str] = &["stroke-to-fill", "instanced"];
 
 const NUM_SCENES: u32 = 2;
 
-struct Renderers {
-    tiling: TileRenderer,
-    stencil: StencilAndCoverRenderer,
-    meshes: MeshRenderer,
-    wpf: WpfMeshRenderer,
-    rectangles: RectangleRenderer,
-    msaa_strokes: MsaaStrokeRenderer,
-    slug: SlugRenderer,
-    vger: VgerRenderer,
-    bands: BandsRenderer,
+struct Brushes {
+    tiling: TileBrush,
+    stencil: StencilAndCoverBrush,
+    meshes: MeshBrush,
+    wpf: WpfMeshBrush,
+    rectangles: RectangleBrush,
+    msaa_strokes: MsaaStrokeBrush,
+    slug: SlugBrush,
+    vger: VgerBrush,
+    bands: BandsBrush,
     /// None if the device can't write to the color format from compute shaders.
-    compute_fill: Option<ComputeFillRenderer>,
+    compute_fill: Option<ComputeFillBrush>,
 }
 
-impl Renderers {
+impl Brushes {
     fn begin_frame(&mut self, allocator: FrameAllocator) {
         self.tiling.begin_frame();
         self.stencil.begin_frame();
@@ -154,14 +154,14 @@ struct App {
     instance: Instance,
     render_namespace: BindingsNamespace,
 
-    renderers: Renderers,
+    brushes: Brushes,
     patterns: Patterns,
 
     overlay: Overlay,
     stats_renderer: OverlayRenderer,
     counters: Counters,
     wgpu_counters: counters::wgpu::Ids,
-    renderer_counters: counters::render::Ids,
+    brush_counters: counters::render::Ids,
     paths: Vec<(Arc<Path>, Option<SvgPattern>, Option<Stroke>)>,
     png_out: Option<String>,
 
@@ -477,14 +477,14 @@ impl App {
         let mut counters = Counters::new(60);
 
         let wgpu_counters = counters::wgpu::register("wgpu", &mut counters);
-        let renderer_counters = counters::render::register("renderer", &mut counters);
+        let brush_counters = counters::render::register("brush", &mut counters);
 
-        counters.enable_history(renderer_counters.batching());
-        counters.enable_history(renderer_counters.prepare());
-        counters.enable_history(renderer_counters.render());
+        counters.enable_history(brush_counters.batching());
+        counters.enable_history(brush_counters.prepare());
+        counters.enable_history(brush_counters.render());
         if instance.gpu_profiling_enabled {
-            counters.enable_history(renderer_counters.cpu_total());
-            counters.enable_history(renderer_counters.gpu_total());
+            counters.enable_history(brush_counters.cpu_total());
+            counters.enable_history(brush_counters.gpu_total());
         }
         counters.enable_history(wgpu_counters.texture_memory());
         counters.enable_history(wgpu_counters.buffer_memory());
@@ -525,8 +525,8 @@ impl App {
 
         let gpu_load = GpuLoad::from_env(&device);
 
-        let mut renderers = Renderers {
-            tiling: tiling.new_renderer(
+        let mut brushes = Brushes {
+            tiling: tiling.new_brush(
                 &device,
                 &mut instance.shaders,
                 0,
@@ -537,28 +537,28 @@ impl App {
                     compute_tiling,
                 },
             ),
-            stencil: stencil_and_cover.new_renderer(1),
-            meshes: tessellation.new_renderer(2),
-            rectangles: rectangles.new_renderer(3),
-            wpf: wpf.new_renderer(4),
-            msaa_strokes: msaa_stroke.new_renderer(&device, 5),
-            slug: slug_factory.new_renderer(6),
-            vger: vger.new_renderer(&device, &instance.shaders, 7),
-            bands: bands.new_renderer(&device, &instance.shaders, 8),
+            stencil: stencil_and_cover.new_brush(1),
+            meshes: tessellation.new_brush(2),
+            rectangles: rectangles.new_brush(3),
+            wpf: wpf.new_brush(4),
+            msaa_strokes: msaa_stroke.new_brush(&device, 5),
+            slug: slug_factory.new_brush(6),
+            vger: vger.new_brush(&device, &instance.shaders, 7),
+            bands: bands.new_brush(&device, &instance.shaders, 8),
             compute_fill: compute_fill_supported.then(|| {
-                ComputeFill::new(&device, instance.shaders.defaults.color_format()).new_renderer(9)
+                ComputeFill::new(&device, instance.shaders.defaults.color_format()).new_brush(9)
             }),
         };
 
-        renderers.tiling.tolerance = tolerance;
-        renderers.tiling.parallel = parallel;
-        renderers.stencil.tolerance = tolerance;
-        renderers.stencil.parallel = parallel;
-        renderers.stencil.use_depth_buffer = occlusion_mode.gpu;
-        renderers.meshes.tolerance = tolerance;
-        renderers.msaa_strokes.tolerance = tolerance;
+        brushes.tiling.tolerance = tolerance;
+        brushes.tiling.parallel = parallel;
+        brushes.stencil.tolerance = tolerance;
+        brushes.stencil.parallel = parallel;
+        brushes.stencil.use_depth_buffer = occlusion_mode.gpu;
+        brushes.meshes.tolerance = tolerance;
+        brushes.msaa_strokes.tolerance = tolerance;
 
-        //renderers.tiling.tiler.draw.max_edges_per_gpu_tile = max_edges_per_gpu_tile;
+        //brushes.tiling.tiler.draw.max_edges_per_gpu_tile = max_edges_per_gpu_tile;
 
         if let Some(name) = print_shader {
             let pipeline = instance.shaders.find_geometry(&name).unwrap();
@@ -614,13 +614,13 @@ impl App {
             surface_desc,
             instance,
             render_namespace,
-            renderers,
+            brushes,
             patterns,
             overlay,
             stats_renderer,
             counters,
             wgpu_counters,
-            renderer_counters,
+            brush_counters,
             paths,
             png_out,
             asap,
@@ -823,7 +823,7 @@ impl App {
             frame.bump_allocator(),
         );
 
-        self.renderers.begin_frame(frame.bump_allocator());
+        self.brushes.begin_frame(frame.bump_allocator());
 
         self.overlay.begin_frame();
 
@@ -834,8 +834,8 @@ impl App {
                 let mut selection = Vec::new();
                 self.counters.select_counters(
                     [
-                        self.renderer_counters.cpu_total(),
-                        self.renderer_counters.gpu_total(),
+                        self.brush_counters.cpu_total(),
+                        self.brush_counters.gpu_total(),
                     ]
                     .iter()
                     .cloned(),
@@ -868,9 +868,9 @@ impl App {
             let mut selection = Vec::new();
             self.counters.select_counters(
                 [
-                    self.renderer_counters.batching(),
-                    self.renderer_counters.prepare(),
-                    self.renderer_counters.render(),
+                    self.brush_counters.batching(),
+                    self.brush_counters.prepare(),
+                    self.brush_counters.render(),
                 ]
                 .iter()
                 .cloned(),
@@ -902,7 +902,7 @@ impl App {
             let fill_str = FILL_RENDERER_STRINGS[self.view.fill_renderer];
             let stroke_str = STROKE_RENDERER_STRINGS[self.view.stroke_renderer];
             self.overlay
-                .draw_item(&format!("Renderers: {fill_str}/{stroke_str}").as_str());
+                .draw_item(&format!("Brushes: {fill_str}/{stroke_str}").as_str());
             self.overlay.end_group();
 
             self.overlay.style.min_group_width = 300;
@@ -910,11 +910,11 @@ impl App {
             selection.clear();
             self.counters.select_counters(
                 [
-                    self.renderer_counters.render_passes(),
-                    self.renderer_counters.draw_calls(),
-                    self.renderer_counters.uploads(),
-                    self.renderer_counters.staging_buffers(),
-                    self.renderer_counters.copy_ops(),
+                    self.brush_counters.render_passes(),
+                    self.brush_counters.draw_calls(),
+                    self.brush_counters.uploads(),
+                    self.brush_counters.staging_buffers(),
+                    self.brush_counters.copy_ops(),
                 ]
                 .iter()
                 .cloned(),
@@ -1023,7 +1023,7 @@ impl App {
             &mut stack,
             &mut frame,
             &mut self.instance,
-            &mut self.renderers,
+            &mut self.brushes,
             &mut self.patterns,
             transform,
         );
@@ -1054,23 +1054,23 @@ impl App {
             load.encode(&mut encoder, profiler);
         }
 
-        let renderers = &mut [
-            &mut self.renderers.tiling as &mut dyn Renderer,
-            &mut self.renderers.stencil,
-            &mut self.renderers.meshes,
-            &mut self.renderers.rectangles,
-            &mut self.renderers.wpf,
-            &mut self.renderers.msaa_strokes,
-            &mut self.renderers.slug,
-            &mut self.renderers.vger,
-            &mut self.renderers.bands,
+        let brushes = &mut [
+            &mut self.brushes.tiling as &mut dyn Brush,
+            &mut self.brushes.stencil,
+            &mut self.brushes.meshes,
+            &mut self.brushes.rectangles,
+            &mut self.brushes.wpf,
+            &mut self.brushes.msaa_strokes,
+            &mut self.brushes.slug,
+            &mut self.brushes.vger,
+            &mut self.brushes.bands,
             // Must stay last: it is absent when unsupported.
         ];
-        let mut renderers: Vec<&mut dyn Renderer> = renderers.into_iter().map(|r| &mut **r).collect();
-        if let Some(compute_fill) = &mut self.renderers.compute_fill {
-            renderers.push(compute_fill);
+        let mut brushes: Vec<&mut dyn Brush> = brushes.into_iter().map(|r| &mut **r).collect();
+        if let Some(compute_fill) = &mut self.brushes.compute_fill {
+            brushes.push(compute_fill);
         }
-        let renderers = &mut renderers[..];
+        let brushes = &mut brushes[..];
 
         stack.finish(&mut frame.passes, &mut frame.resources);
 
@@ -1107,7 +1107,7 @@ impl App {
         };
         let stats =
             self.instance
-                .render_frame(frame, &[], external_attachments, &mut encoder, renderers);
+                .render_frame(frame, &[], external_attachments, &mut encoder, brushes);
 
         if let Some(load) = &self.gpu_load {
             let profiler = self.instance.gpu_profiling_enabled.then_some(&self.instance.gpu_profiler);
@@ -1178,17 +1178,17 @@ impl App {
         let fbt = stats.prepare_time_ms;
         let rt = stats.upload_time_ms + stats.render_time_ms;
         let pt = 0.0;
-        self.counters.set(self.renderer_counters.batching(), rec_t);
-        self.counters.set(self.renderer_counters.prepare(), fbt);
-        self.counters.set(self.renderer_counters.render(), rt);
-        self.counters.set(self.renderer_counters.present(), pt);
-        self.counters.set(self.renderer_counters.cpu_total(), rec_t + fbt + rt);
-        self.counters.set(self.renderer_counters.gpu_total(), self.instance.previous_gpu_time);
-        self.counters.set(self.renderer_counters.render_passes(), stats.render_passes as f32);
-        self.counters.set(self.renderer_counters.draw_calls(), stats.draw_calls as f32);
-        self.counters.set(self.renderer_counters.uploads(), stats.uploads.bytes as f32 / 1000.0, );
-        self.counters.set(self.renderer_counters.copy_ops(), stats.uploads.copy_ops as f32, );
-        self.counters.set(self.renderer_counters.staging_buffers(), stats.staging_buffers as f32, );
+        self.counters.set(self.brush_counters.batching(), rec_t);
+        self.counters.set(self.brush_counters.prepare(), fbt);
+        self.counters.set(self.brush_counters.render(), rt);
+        self.counters.set(self.brush_counters.present(), pt);
+        self.counters.set(self.brush_counters.cpu_total(), rec_t + fbt + rt);
+        self.counters.set(self.brush_counters.gpu_total(), self.instance.previous_gpu_time);
+        self.counters.set(self.brush_counters.render_passes(), stats.render_passes as f32);
+        self.counters.set(self.brush_counters.draw_calls(), stats.draw_calls as f32);
+        self.counters.set(self.brush_counters.uploads(), stats.uploads.bytes as f32 / 1000.0, );
+        self.counters.set(self.brush_counters.copy_ops(), stats.uploads.copy_ops as f32, );
+        self.counters.set(self.brush_counters.staging_buffers(), stats.staging_buffers as f32, );
 
         let wgpu_counters = self.device.get_internal_counters();
         debug_overlay::update_wgpu_internal_counters(
@@ -1250,7 +1250,7 @@ fn paint_scene(
     stack: &mut RenderStack,
     frame: &mut Frame,
     _instance: &mut Instance,
-    renderers: &mut Renderers,
+    brushes: &mut Brushes,
     patterns: &mut Patterns,
     view_transform: TransformId,
 ) {
@@ -1277,7 +1277,7 @@ fn paint_scene(
         );
 
         let mut ctx = stack.render_ctx().unwrap();
-        renderers
+        brushes
             .tiling
             .fill_surface(&mut ctx, &frame.transforms.identity(), gradient);
     }
@@ -1307,7 +1307,7 @@ fn paint_scene(
             };
 
             let path = FilledPath::new(path.clone());
-            renderers
+            brushes
                 .fill(fill_renderer)
                 .fill_path(&mut ctx, transform, path, pattern);
         }
@@ -1371,7 +1371,7 @@ fn paint_scene(
 
             match stroke_renderer {
                 crate::INSTANCED => {
-                    renderers.msaa_strokes.stroke_path(
+                    brushes.msaa_strokes.stroke_path(
                         &mut ctx,
                         transform,
                         path.clone(),
@@ -1394,7 +1394,7 @@ fn paint_scene(
 
                     let stroked_path = stroked_path.build();
                     let path = FilledPath::new(Arc::new(stroked_path));
-                    renderers
+                    brushes
                         .fill(fill_renderer)
                         .fill_path(&mut ctx, transform, path, pattern);
                 }
@@ -1537,7 +1537,7 @@ fn paint_scene(
         );
 
         ninepatch.for_each_segment(&mut |rect, side| {
-            renderers.rectangles.fill_transformed_rect(
+            brushes.rectangles.fill_transformed_rect(
                 &mut task_ctx1,
                 r,
                 &rect.inflate(-1.0, -1.0),
@@ -1566,7 +1566,7 @@ fn paint_scene(
 
         let mut ctx = stack.render_ctx().unwrap();
 
-        renderers.rectangles.fill_rect(
+        brushes.rectangles.fill_rect(
             &mut ctx,
             &task1_dst_rect,
             Sides::ALL,
@@ -1585,7 +1585,7 @@ fn paint_scene(
             },
         );
 
-        renderers.rectangles.fill_rect(
+        brushes.rectangles.fill_rect(
             &mut task_ctx2,
             &SurfaceRect {
                 min: point(-10.0, -10.0),
@@ -1597,7 +1597,7 @@ fn paint_scene(
 
         let atlas_loc2 = stack.pop().unwrap();
 
-        if let Some(compute_fill) = &mut renderers.compute_fill {
+        if let Some(compute_fill) = &mut brushes.compute_fill {
             // Allocate a target in a pooled storage texture without drawing
             // into it. Its render pass is empty and doesn't clear, so it is
             // skipped and the content written by the compute pass is kept.
@@ -1638,7 +1638,7 @@ fn paint_scene(
                 1.0,
                 true,
             );
-            renderers.rectangles.fill_rect(
+            brushes.rectangles.fill_rect(
                 &mut stack.render_ctx().unwrap(),
                 &dst_rect,
                 Sides::ALL,
@@ -1660,7 +1660,7 @@ fn paint_scene(
             0.5,
             false,
         );
-        renderers.rectangles.fill_rect(
+        brushes.rectangles.fill_rect(
             &mut ctx,
             &img_bounds,
             Sides::ALL,
@@ -1680,7 +1680,7 @@ fn paint_scene(
                 .rounded_corner
                 .non_uniform(&mut f32_buffer, &rect, 20.0, 30.0, 40.0, 1350.0);
 
-        renderers.rectangles.fill_transformed_rect(
+        brushes.rectangles.fill_transformed_rect(
             &mut ctx,
             stretched,
             &rect,
@@ -1697,7 +1697,7 @@ fn paint_scene(
         builder.end(true);
 
         let fill: FilledPath = builder.build().into();
-        renderers.fill(fill_renderer).fill_path(
+        brushes.fill(fill_renderer).fill_path(
             &mut ctx,
             frame.transforms.identity(),
             fill, //.inverted(),
@@ -1781,14 +1781,14 @@ fn paint_scene(
         if false {
             let transform = frame.transforms.get(view_transform);
             let offset_path = builder2.build();
-            renderers.tiling.fill_path(
+            brushes.tiling.fill_path(
                 &mut ctx,
                 transform,
                 offset_path.clone(),
                 patterns.colors.add(Color::RED),
             );
 
-            renderers.meshes.stroke_path(
+            brushes.meshes.stroke_path(
                 &mut ctx,
                 transform,
                 offset_path.clone(),
@@ -1800,7 +1800,7 @@ fn paint_scene(
                     a: 255,
                 }),
             );
-            renderers.meshes.stroke_path(
+            brushes.meshes.stroke_path(
                 &mut ctx,
                 transform,
                 path_to_offset.clone(),
@@ -1821,7 +1821,7 @@ fn paint_scene(
             b.quadratic_bezier_to(point(200.0, 110.0), point(200.0, 200.0));
             b.quadratic_bezier_to(point(200.0, 300.0), point(110.0, 200.0));
             b.end(false);
-            renderers.meshes.stroke_path(
+            brushes.meshes.stroke_path(
                 &mut ctx,
                 transform,
                 b.build(),
@@ -1835,7 +1835,7 @@ fn paint_scene(
             for evt in offset_path.as_slice() {
                 match evt {
                     PathEvent::Begin { at } => {
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -1847,7 +1847,7 @@ fn paint_scene(
                         );
                     }
                     PathEvent::Line { to, .. } => {
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -1859,7 +1859,7 @@ fn paint_scene(
                         );
                     }
                     PathEvent::Quadratic { ctrl, to, .. } => {
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -1869,7 +1869,7 @@ fn paint_scene(
                             },
                             blue,
                         );
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -1881,7 +1881,7 @@ fn paint_scene(
                         );
                     }
                     PathEvent::Cubic { ctrl1, ctrl2, to, .. } => {
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -1891,7 +1891,7 @@ fn paint_scene(
                             },
                             blue,
                         );
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -1901,7 +1901,7 @@ fn paint_scene(
                             },
                             blue,
                         );
-                        renderers.meshes.fill_circle(
+                        brushes.meshes.fill_circle(
                             &mut ctx,
                             transform,
                             Circle {
@@ -2150,7 +2150,7 @@ pub trait FillPath {
     );
 }
 
-impl FillPath for TileRenderer {
+impl FillPath for TileBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,
@@ -2162,7 +2162,7 @@ impl FillPath for TileRenderer {
     }
 }
 
-impl FillPath for StencilAndCoverRenderer {
+impl FillPath for StencilAndCoverBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,
@@ -2174,7 +2174,7 @@ impl FillPath for StencilAndCoverRenderer {
     }
 }
 
-impl FillPath for MeshRenderer {
+impl FillPath for MeshBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,
@@ -2186,7 +2186,7 @@ impl FillPath for MeshRenderer {
     }
 }
 
-impl FillPath for WpfMeshRenderer {
+impl FillPath for WpfMeshBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,
@@ -2198,7 +2198,7 @@ impl FillPath for WpfMeshRenderer {
     }
 }
 
-impl FillPath for SlugRenderer {
+impl FillPath for SlugBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,
@@ -2210,7 +2210,7 @@ impl FillPath for SlugRenderer {
     }
 }
 
-impl FillPath for VgerRenderer {
+impl FillPath for VgerBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,
@@ -2222,7 +2222,7 @@ impl FillPath for VgerRenderer {
     }
 }
 
-impl FillPath for BandsRenderer {
+impl FillPath for BandsBrush {
     fn fill_path(
         &self,
         ctx: &mut RenderPassContext,

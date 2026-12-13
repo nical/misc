@@ -19,7 +19,7 @@ use core::shading::{BlendMode, ShaderPatternId, GeometryId, RenderPipelineIndex,
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::shape::{Circle, FilledPath};
-use core::render_pass::{RenderPassContext, RendererId, ZIndex};
+use core::render_pass::{RenderPassContext, BrushId, ZIndex};
 use core::render_task::RenderTask;
 use core::pattern::BuiltPattern;
 use core::transform::{Transforms, TransformId};
@@ -147,8 +147,8 @@ impl std::ops::AddAssign<Self> for Stats {
     }
 }
 
-pub struct StencilAndCoverRenderer {
-    renderer_id: RendererId,
+pub struct StencilAndCoverBrush {
+    brush_id: BrushId,
     stencil_vertices: Option<StreamId>,
     stencil_indices: Option<StreamId>,
     cover_indices: Option<StreamId>,
@@ -166,19 +166,19 @@ pub struct StencilAndCoverRenderer {
     shared: Arc<StencilAndCoverResources>,
 }
 
-impl StencilAndCoverRenderer {
+impl StencilAndCoverBrush {
     pub(crate) fn new(
         shared: Arc<StencilAndCoverResources>,
-        renderer_id: RendererId,
+        brush_id: BrushId,
     ) -> Self {
-        StencilAndCoverRenderer {
-            renderer_id,
+        StencilAndCoverBrush {
+            brush_id,
             stencil_vertices: None,
             stencil_indices: None,
             cover_indices: None,
             draws: FrameVec::new_in(FrameAllocator::fallback()),
             parallel_draws: FrameVec::new_in(FrameAllocator::fallback()),
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             cover_geometry: shared.cover_geometry,
             stats: Stats {
                 stencil_batches: 0,
@@ -303,9 +303,9 @@ impl StencilAndCoverRenderer {
         self.cover_indices = Some(cover_idx_stream);
 
         for pass in passes {
-            let id = self.renderer_id;
+            let id = self.brush_id;
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
-            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+            for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, batch_info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draws_start = self.draws.len();
@@ -743,7 +743,7 @@ fn generate_cover_geometry(
     cover.indices.push(d);
 }
 
-impl core::Renderer for StencilAndCoverRenderer {
+impl core::Brush for StencilAndCoverBrush {
     fn name(&self) -> &'static str { "stencil-and-cover" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

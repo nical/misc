@@ -1,6 +1,6 @@
 //! Headless benchmark for the CPU side of the tiling renderer.
 //!
-//! This exercises the same per-frame work as `TileRenderer::prepare_single_thread`
+//! This exercises the same per-frame work as `TileBrush::prepare_single_thread`
 //! (flattening, binning, sorting, tile generation, occlusion culling and staging
 //! buffer writes) without requiring a GPU device: the staging buffer pool runs
 //! in CPU-only mode.
@@ -127,7 +127,7 @@ fn run_svg(filename: &str, options: &Options) {
     let mut tiler = Tiler::new();
     let mut frame_times = Vec::with_capacity(options.frames as usize);
     let mut stats = FrameStats::default();
-    // Recycled across frames like TileRenderer does.
+    // Recycled across frames like TileBrush does.
     let mut mask_tiles_scratch = Vec::new();
     let mut occlusion_scratch = OcclusionBuffer::disabled();
     // The real renderer recycles mapped staging buffers between frames, so

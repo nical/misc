@@ -1,5 +1,5 @@
 #![allow(unused)]
-//! An empty render that serves as a template for quickly adding new renderers
+//! An empty render that serves as a template for quickly adding new brushes
 
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::pattern::BuiltPattern;
@@ -8,7 +8,7 @@ use core::transform::{Transform, TransformId, Transforms};
 use core::shape::FilledPath;
 use core::units::LocalRect;
 use core::render_pass::{
-    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId, ZIndex
+    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, BrushId, ZIndex
 };
 use core::batching::{BatchFlags, BatchHandle, BatchId};
 use core::shading::{PrepareRenderPipelines, RenderPipelineIndex};
@@ -47,22 +47,22 @@ struct Draw {
     pipeline_idx: RenderPipelineIndex,
 }
 
-pub struct TemplateRenderer {
-    renderer_id: RendererId,
+pub struct TemplateBrush {
+    brush_id: BrushId,
 
     batches: BatchHandle<Fill, BatchInfo>,
     draws: FrameVec<Draw>,
 }
 
-impl TemplateRenderer {
+impl TemplateBrush {
     pub(crate) fn new(
-        renderer_id: RendererId,
+        brush_id: BrushId,
     ) -> Self {
-        TemplateRenderer {
-            renderer_id,
+        TemplateBrush {
+            brush_id,
 
             draws: FrameVec::new_in(FrameAllocator::fallback()),
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
         }
     }
 
@@ -123,7 +123,7 @@ impl TemplateRenderer {
     }
 }
 
-impl core::Renderer for TemplateRenderer {
+impl core::Brush for TemplateBrush {
     fn name(&self) -> &'static str { "TODO" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
@@ -132,10 +132,10 @@ impl core::Renderer for TemplateRenderer {
         }
 
         self.draws = FrameVec::new_in(ctx.allocator.clone());
-        let id = self.renderer_id;
+        let id = self.brush_id;
         for pass in passes {
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
-            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+            for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draw_start = self.draws.len() as u32;

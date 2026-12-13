@@ -7,7 +7,7 @@ use core::gpu::{GpuBufferAddress, GpuBufferResources, GpuBufferWriter, GpuStream
 use core::path::{FillRule, PathEvent};
 use core::pattern::BuiltPattern;
 use core::render_pass::{
-    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId, ZIndex,
+    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, BrushId, ZIndex,
 };
 use core::render_task::RenderTask;
 use core::shading::{BindGroupLayoutId, GeometryId, RenderPipelineIndex, RenderPipelineKey};
@@ -37,9 +37,9 @@ struct Fill {
     task: RenderTask,
 }
 
-pub struct VgerRenderer {
+pub struct VgerBrush {
     #[allow(unused)]
-    renderer_id: RendererId,
+    brush_id: BrushId,
     geometry: GeometryId,
     batches: BatchHandle<Fill, BatchInfo>,
     instances: Option<StreamId>,
@@ -54,19 +54,19 @@ pub struct VgerRenderer {
     curve_epoch: u32,
 }
 
-impl VgerRenderer {
+impl VgerBrush {
     pub(crate) fn new(
-        renderer_id: RendererId,
+        brush_id: BrushId,
         geometry: GeometryId,
         bind_group_layout: BindGroupLayoutId,
         curve_store: GpuBufferResources,
         bind_group: wgpu::BindGroup,
     ) -> Self {
         let curve_epoch = curve_store.epoch();
-        VgerRenderer {
-            renderer_id,
+        VgerBrush {
+            brush_id,
             geometry,
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             instances: None,
             scanner: PathScanner::new(),
             band_curves: Vec::new(),
@@ -269,7 +269,7 @@ impl VgerRenderer {
     }
 }
 
-impl core::Renderer for VgerRenderer {
+impl core::Brush for VgerBrush {
     fn name(&self) -> &'static str { "vger" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

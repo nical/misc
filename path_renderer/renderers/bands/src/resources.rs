@@ -1,4 +1,4 @@
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::bytemuck;
 use core::gpu::{GpuBufferDescriptor, GpuBufferResources};
 use core::shading::{
@@ -8,7 +8,7 @@ use core::shading::{
 use core::units::*;
 use core::wgpu;
 
-use crate::{AaMode, BandsOptions, BandsRenderer};
+use crate::{AaMode, BandsOptions, BandsBrush};
 
 /// Per-instance data sent to the GPU.
 ///
@@ -110,12 +110,12 @@ impl Bands {
         }
     }
 
-    pub fn new_renderer(
+    pub fn new_brush(
         &self,
         device: &wgpu::Device,
         shaders: &Shaders,
-        renderer_id: RendererId,
-    ) -> BandsRenderer {
+        brush_id: BrushId,
+    ) -> BandsBrush {
         const DATA_TEXTURE_WIDTH:u32 = 4096;
 
         let curve_desc = GpuBufferDescriptor::Texture {
@@ -145,8 +145,8 @@ impl Bands {
             ],
         });
 
-        BandsRenderer::new(
-            renderer_id,
+        BandsBrush::new(
+            brush_id,
             self.geometry,
             self.bind_group_layout,
             curve_store,

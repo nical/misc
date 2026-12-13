@@ -12,8 +12,8 @@ use crate::transfer::{Transfer, Transfers};
 use crate::transform::Transforms;
 use crate::worker::Workers;
 use crate::{
-    BindingResolver, BindingsId, BindingsNamespace, PrepareContext, PrepareWorkerData, Renderer,
-    RendererStats, UploadContext, WgpuContext,
+    BindingResolver, BindingsId, BindingsNamespace, PrepareContext, PrepareWorkerData, Brush,
+    BrushStats, UploadContext, WgpuContext,
 };
 
 pub fn ms(duration: Duration) -> f32 {
@@ -143,9 +143,9 @@ impl Instance {
         external_inputs: &[Option<&wgpu::BindGroup>],
         external_attachments: &[Option<&wgpu::TextureView>],
         encoder: &mut wgpu::CommandEncoder,
-        renderers: &mut [&mut dyn Renderer],
+        brushes: &mut [&mut dyn Brush],
     ) -> RenderStats {
-        let mut stats = RenderStats::new(renderers.len());
+        let mut stats = RenderStats::new(brushes.len());
         let bump_allocator = frame.bump_allocator();
 
         let prepare_start_time = Instant::now();
@@ -184,10 +184,10 @@ impl Instance {
 
         let mut start = Instant::now();
         let passes = &mut frame.passes.render_passes;
-        for (idx, renderer) in renderers.iter_mut().enumerate() {
-            renderer.prepare(&mut ctx, passes);
+        for (idx, brush) in brushes.iter_mut().enumerate() {
+            brush.prepare(&mut ctx, passes);
             let end = Instant::now();
-            stats.renderers[idx].prepare_time += ms(end - start);
+            stats.brushes[idx].prepare_time += ms(end - start);
             start = end;
         }
 
@@ -273,11 +273,11 @@ impl Instance {
             },
         };
 
-        for (idx, renderer) in renderers.iter_mut().enumerate() {
-            let renderer_upload_start = Instant::now();
-            stats.uploads += renderer.upload(&mut ctx);
-            let stats = &mut stats.renderers[idx];
-            stats.upload_time = ms(Instant::now() - renderer_upload_start);
+        for (idx, brush) in brushes.iter_mut().enumerate() {
+            let brush_upload_start = Instant::now();
+            stats.uploads += brush.upload(&mut ctx);
+            let stats = &mut stats.brushes[idx];
+            stats.upload_time = ms(Instant::now() - brush_upload_start);
         }
 
         let render_start_time = Instant::now();
@@ -301,7 +301,7 @@ impl Instance {
             bindings: &bindings,
             render_pipelines: &self.render_pipelines,
             gpu_profiler: &mut self.gpu_profiler,
-            stats: &mut stats.renderers,
+            stats: &mut stats.brushes,
         };
 
         let render_passes = &frame.passes.render_passes;
@@ -311,9 +311,9 @@ impl Instance {
                     let index = index as usize;
                     let compute = compute_schedule.take_group(index);
                     if !compute.is_empty() {
-                        encode_compute_commands(&mut ctx, renderers, compute_schedule.commands(compute));
+                        encode_compute_commands(&mut ctx, brushes, compute_schedule.commands(compute));
                     }
-                    render_passes[index].render(&mut ctx, renderers);
+                    render_passes[index].render(&mut ctx, brushes);
                 }
                 PassId::Transfer(index) => {
                     let pass = &mut frame.passes.transfer_passes[index as usize];
@@ -323,19 +323,19 @@ impl Instance {
         }
         let end = compute_schedule.take_group(render_passes.len());
         if !end.is_empty() {
-            encode_compute_commands(&mut ctx, renderers, compute_schedule.commands(end));
+            encode_compute_commands(&mut ctx, brushes, compute_schedule.commands(end));
         }
         debug_assert_eq!(compute_schedule.next_group_pass(), None);
 
         //self.gpu_profiler.end_query(encoder, profiler_query);
 
         stats.render_passes = frame.passes.render_passes.len() as u32;
-        stats.draw_calls = stats.renderers.iter().map(|s| s.draw_calls).sum();
+        stats.draw_calls = stats.brushes.iter().map(|s| s.draw_calls).sum();
 
         stats.render_time_ms = ms(Instant::now() - render_start_time);
 
-        for renderer in renderers.iter_mut() {
-            renderer.end_frame();
+        for brush in brushes.iter_mut() {
+            brush.end_frame();
         }
 
         stats
@@ -430,7 +430,7 @@ impl Frame {
 
 #[derive(Clone, Debug)]
 pub struct RenderStats {
-    pub renderers: Vec<RendererStats>,
+    pub brushes: Vec<BrushStats>,
     pub render_passes: u32,
     pub draw_calls: u32,
     pub prepare_time_ms: f32,
@@ -442,9 +442,9 @@ pub struct RenderStats {
 }
 
 impl RenderStats {
-    pub fn new(num_renderers: usize) -> Self {
+    pub fn new(num_brushes: usize) -> Self {
         RenderStats {
-            renderers: vec![RendererStats::default(); num_renderers],
+            brushes: vec![BrushStats::default(); num_brushes],
             render_passes: 0,
             draw_calls: 0,
             prepare_time_ms: 0.0,
@@ -472,7 +472,7 @@ impl<'l> BindingResolver for Bindings<'l> {
     fn resolve_input(&self, binding: BindingsId) -> Option<&wgpu::BindGroup> {
         match binding.namespace() {
             BindingsNamespace::EXTERNAL => self.external_inputs[binding.index()],
-            BindingsNamespace::RENDERER => None,
+            BindingsNamespace::BRUSH => None,
             BindingsNamespace::NONE => None,
             BindingsNamespace::TEMP => self.resources[binding.index()].as_input.as_ref(),
             BindingsNamespace(idx) => {
@@ -498,7 +498,7 @@ impl<'l> BindingResolver for Bindings<'l> {
     fn resolve_attachment(&self, binding: BindingsId) -> Option<&wgpu::TextureView> {
         match binding.namespace() {
             BindingsNamespace::EXTERNAL => self.external_attachments[binding.index()],
-            BindingsNamespace::RENDERER => None,
+            BindingsNamespace::BRUSH => None,
             BindingsNamespace::NONE => None,
             BindingsNamespace::TEMP => self.resources[binding.index()].as_attachment.as_ref(),
             BindingsNamespace(idx) => {
@@ -524,7 +524,7 @@ impl<'l> BindingResolver for Bindings<'l> {
     fn resolve_texture(&self, binding: BindingsId) -> Option<&wgpu::Texture> {
         match binding.namespace() {
             BindingsNamespace::EXTERNAL => None,
-            BindingsNamespace::RENDERER => None,
+            BindingsNamespace::BRUSH => None,
             BindingsNamespace::NONE => None,
             BindingsNamespace::TEMP => self.resources[binding.index()].texture.as_ref(),
             BindingsNamespace(idx) => {

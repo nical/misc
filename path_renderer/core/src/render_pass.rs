@@ -8,7 +8,7 @@ use crate::resources::GpuResources;
 use crate::shading::{DepthMode, RenderPipelines, StencilMode, SurfaceDrawConfig, SurfaceKind};
 use crate::path::FillRule;
 use crate::units::SurfaceIntSize;
-use crate::{BindingResolver, BindingsId, RenderContext, Renderer, RendererStats};
+use crate::{BindingResolver, BindingsId, RenderContext, Brush, BrushStats};
 use std::ops::Range;
 use std::time::Instant;
 
@@ -48,7 +48,7 @@ impl Default for ZIndices {
     }
 }
 
-pub type RendererId = u16;
+pub type BrushId = u16;
 
 /// The surface parameters for render passes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -163,7 +163,7 @@ impl RenderPassConfig {
     }
 }
 
-// Parameter for the renderers's bathing methods.
+// Parameter for the brush's batching methods.
 // For now it matches the RenderPassBuilder it is created from
 // but it may become a subset of it.
 pub struct RenderPassContext<'l> {
@@ -318,7 +318,7 @@ impl BuiltRenderPass {
 
     /// Split the pass into its batch ids and batch data.
     ///
-    /// This allows iterating the ids of a renderer while mutating its batch
+    /// This allows iterating the ids of a brush while mutating its batch
     /// list without copying the ids or indexing the pass in the loop.
     pub fn batches_and_store_mut(&mut self) -> (&[BatchId], &mut BatchStore) {
         (&self.batches, &mut self.batch_store)
@@ -343,23 +343,23 @@ impl BuiltRenderPass {
     pub fn render(
         &self,
         ctx: &mut PassEncoderContext,
-        renderers: &[&mut dyn Renderer],
+        brushes: &[&mut dyn Brush],
     ) {
         let mut commands = RenderCommands::new_in(self.batch_store.allocator());
         for batch in &self.batches {
             commands.set_scissor_rect(&batch.scissor);
-            let renderer_prepare_start = Instant::now();
-            let renderer_idx = batch.renderer as usize;
-            renderers[renderer_idx].add_render_commands(*batch, &mut commands);
-            let stats = &mut ctx.stats[renderer_idx];
-            stats.prepare_time += crate::instance::ms(Instant::now() - renderer_prepare_start);
+            let brush_prepare_start = Instant::now();
+            let brush_idx = batch.brush as usize;
+            brushes[brush_idx].add_render_commands(*batch, &mut commands);
+            let stats = &mut ctx.stats[brush_idx];
+            stats.prepare_time += crate::instance::ms(Instant::now() - brush_prepare_start);
         }
 
         commands.end_render_pass();
 
         commands.render_pass(
             ctx,
-            renderers,
+            brushes,
             Some(&self.batch_store),
             self.kind,
             self.size,
@@ -387,7 +387,7 @@ impl BuiltRenderPass {
 /// Encode compute commands in a compute pass of their own.
 pub(crate) fn encode_compute_commands(
     ctx: &mut PassEncoderContext,
-    renderers: &[&mut dyn Renderer],
+    brushes: &[&mut dyn Brush],
     compute_commands: &[RenderCommandId],
 ) {
     let mut commands = RenderCommands::new();
@@ -402,7 +402,7 @@ pub(crate) fn encode_compute_commands(
     };
     commands.render_pass(
         ctx,
-        renderers,
+        brushes,
         None,
         PassKind::Compute,
         SurfaceIntSize::zero(),
@@ -435,13 +435,13 @@ pub struct AttachmentFlags {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RenderCommandId {
-    pub renderer: RendererId,
+    pub brush: BrushId,
     pub request_pre_pass: bool,
-    /// Spare bits that can be used by the renderer.
+    /// Spare bits that can be used by the brush.
     pub flags: u8,
-    /// Interpreted by the renderer.
+    /// Interpreted by the brush.
     ///
-    /// If Renderer::add_render_commands is not implemented manually,
+    /// If Brush::add_render_commands is not implemented manually,
     /// defaults to the batch index.
     pub index: u32,
 
@@ -449,9 +449,9 @@ pub struct RenderCommandId {
 }
 
 impl RenderCommandId {
-    pub fn new(renderer: RendererId, index: u32) -> Self {
+    pub fn new(brush: BrushId, index: u32) -> Self {
         RenderCommandId {
-            renderer,
+            brush,
             request_pre_pass: false,
             flags: 0,
             index,
@@ -463,7 +463,7 @@ impl RenderCommandId {
 impl From<BatchId> for RenderCommandId {
     fn from(batch: BatchId) -> Self {
         RenderCommandId {
-            renderer: batch.renderer,
+            brush: batch.brush,
             request_pre_pass: false,
             flags: 0,
             index: batch.index,
@@ -531,16 +531,16 @@ impl RenderCommands {
     }
 
     fn request_pre_pass(&mut self, command: RenderCommandId) {
-        let renderer = command.renderer as usize;
-        while self.requested_pre_pass.len() <= renderer {
+        let brush = command.brush as usize;
+        while self.requested_pre_pass.len() <= brush {
             self.requested_pre_pass.push(false);
         }
-        if self.requested_pre_pass[renderer] {
+        if self.requested_pre_pass[brush] {
             self.finish_sub_pass();
             self.pre_passes.push(command)
         }
 
-        self.requested_pre_pass[renderer] = true;
+        self.requested_pre_pass[brush] = true;
     }
 
     fn finish_sub_pass(&mut self) {
@@ -577,7 +577,7 @@ impl RenderCommands {
     pub fn render_pass(
         &self,
         ctx: &mut PassEncoderContext,
-        renderers: &[&mut dyn Renderer],
+        brushes: &[&mut dyn Brush],
         batch_store: Option<&BatchStore>,
         kind: PassKind,
         size: SurfaceIntSize,
@@ -587,10 +587,10 @@ impl RenderCommands {
         for sub_pass in &self.sub_passes {
             match kind {
                 PassKind::Render => {
-                    self.render_sub_pass(ctx, renderers, batch_store, sub_pass, size, io, config);
+                    self.render_sub_pass(ctx, brushes, batch_store, sub_pass, size, io, config);
                 }
                 PassKind::Compute => {
-                    self.compute_sub_pass(ctx, renderers, batch_store, sub_pass, io);
+                    self.compute_sub_pass(ctx, brushes, batch_store, sub_pass, io);
                 }
             }
         }
@@ -607,7 +607,7 @@ impl RenderCommands {
     fn render_sub_pass(
         &self,
         ctx: &mut PassEncoderContext,
-        renderers: &[&mut dyn Renderer],
+        brushes: &[&mut dyn Brush],
         batch_store: Option<&BatchStore>,
         sub_pass: &SubPass,
         size: SurfaceIntSize,
@@ -722,19 +722,19 @@ impl RenderCommands {
             );
         };
 
-        let mut prev_renderer = None;
+        let mut prev_brush = None;
         let mut start_idx = sub_pass.order_independent.start;
 
         for idx in sub_pass.order_independent.clone() {
             let command = &self.order_independent[idx];
             let scissor_changed = command.scissor != current_scissor;
-            if (Some(command.renderer) != prev_renderer || scissor_changed) && prev_renderer.is_some() {
+            if (Some(command.brush) != prev_brush || scissor_changed) && prev_brush.is_some() {
                 let commands = &self.order_independent[start_idx..idx];
-                let renderer_idx = prev_renderer.unwrap() as usize;
+                let brush_idx = prev_brush.unwrap() as usize;
                 self.render_commands(
                     commands,
-                    renderer_idx,
-                    renderers,
+                    brush_idx,
+                    brushes,
                     batch_store,
                     ctx.device,
                     ctx.render_pipelines,
@@ -753,16 +753,16 @@ impl RenderCommands {
             }
 
             current_scissor = command.scissor;
-            prev_renderer = Some(command.renderer);
+            prev_brush = Some(command.brush);
         }
 
         if start_idx != sub_pass.order_independent.end {
             let commands = &self.order_independent[start_idx..sub_pass.order_independent.end];
-            let renderer_idx = prev_renderer.unwrap() as usize;
+            let brush_idx = prev_brush.unwrap() as usize;
             self.render_commands(
                 commands,
-                renderer_idx,
-                renderers,
+                brush_idx,
+                brushes,
                 batch_store,
                 ctx.device,
                 ctx.render_pipelines,
@@ -775,18 +775,18 @@ impl RenderCommands {
             );
         }
 
-        let mut prev_renderer = None;
+        let mut prev_brush = None;
         let mut start_idx = sub_pass.ordered.start;
         for idx in sub_pass.ordered.clone() {
             let command = &self.ordered[idx];
             let scissor_changed = command.scissor != current_scissor;
-            if (Some(command.renderer) != prev_renderer || scissor_changed) && prev_renderer.is_some() {
+            if (Some(command.brush) != prev_brush || scissor_changed) && prev_brush.is_some() {
                 let commands = &self.ordered[start_idx..idx];
-                let renderer_idx = prev_renderer.unwrap() as usize;
+                let brush_idx = prev_brush.unwrap() as usize;
                 self.render_commands(
                     commands,
-                    renderer_idx,
-                    renderers,
+                    brush_idx,
+                    brushes,
                     batch_store,
                     ctx.device,
                     ctx.render_pipelines,
@@ -805,16 +805,16 @@ impl RenderCommands {
             }
 
             current_scissor = command.scissor;
-            prev_renderer = Some(command.renderer);
+            prev_brush = Some(command.brush);
         }
 
         if start_idx != sub_pass.ordered.end {
             let commands = &self.ordered[start_idx..sub_pass.ordered.end];
-            let renderer_idx = prev_renderer.unwrap() as usize;
+            let brush_idx = prev_brush.unwrap() as usize;
             self.render_commands(
                 commands,
-                renderer_idx,
-                renderers,
+                brush_idx,
+                brushes,
                 batch_store,
                 ctx.device,
                 ctx.render_pipelines,
@@ -833,7 +833,7 @@ impl RenderCommands {
     fn compute_sub_pass(
         &self,
         ctx: &mut PassEncoderContext,
-        renderers: &[&mut dyn Renderer],
+        brushes: &[&mut dyn Brush],
         batch_store: Option<&BatchStore>,
         sub_pass: &SubPass,
         io: &RenderPassIo,
@@ -851,19 +851,19 @@ impl RenderCommands {
 
         let profiler_query = ctx.gpu_profiler.begin_query("compute pass", &mut wgpu_pass);
 
-        let mut prev_renderer = None;
+        let mut prev_brush = None;
         let mut start_idx = sub_pass.order_independent.start;
 
         for idx in sub_pass.order_independent.clone() {
             let command = &self.order_independent[idx];
-            if (Some(command.renderer) != prev_renderer) && prev_renderer.is_some() {
+            if (Some(command.brush) != prev_brush) && prev_brush.is_some() {
                 let commands = &self.order_independent[start_idx..idx];
-                let renderer_idx = prev_renderer.unwrap() as usize;
+                let brush_idx = prev_brush.unwrap() as usize;
 
                 self.compute_commands(
                     commands,
-                    renderer_idx,
-                    renderers,
+                    brush_idx,
+                    brushes,
                     batch_store,
                     ctx.device,
                     ctx.render_pipelines,
@@ -876,17 +876,17 @@ impl RenderCommands {
                 start_idx = idx;
             }
 
-            prev_renderer = Some(command.renderer);
+            prev_brush = Some(command.brush);
         }
 
         if start_idx != sub_pass.order_independent.end {
             let commands = &self.order_independent[start_idx..sub_pass.order_independent.end];
-            let renderer_idx = prev_renderer.unwrap() as usize;
+            let brush_idx = prev_brush.unwrap() as usize;
 
             self.compute_commands(
                 commands,
-                renderer_idx,
-                renderers,
+                brush_idx,
+                brushes,
                 batch_store,
                 ctx.device,
                 ctx.render_pipelines,
@@ -898,18 +898,18 @@ impl RenderCommands {
             );
         }
 
-        let mut prev_renderer = None;
+        let mut prev_brush = None;
         let mut start_idx = sub_pass.ordered.start;
         for idx in sub_pass.ordered.clone() {
             let command = &self.ordered[idx];
-            if Some(command.renderer) != prev_renderer && prev_renderer.is_some() {
+            if Some(command.brush) != prev_brush && prev_brush.is_some() {
                 let commands = &self.ordered[start_idx..idx];
-                let renderer_idx = prev_renderer.unwrap() as usize;
+                let brush_idx = prev_brush.unwrap() as usize;
 
                 self.compute_commands(
                     commands,
-                    renderer_idx,
-                    renderers,
+                    brush_idx,
+                    brushes,
                     batch_store,
                     ctx.device,
                     ctx.render_pipelines,
@@ -922,16 +922,16 @@ impl RenderCommands {
                 start_idx = idx;
             }
 
-            prev_renderer = Some(command.renderer);
+            prev_brush = Some(command.brush);
         }
 
         if start_idx != sub_pass.ordered.end {
             let commands = &self.ordered[start_idx..sub_pass.ordered.end];
-            let renderer_idx = prev_renderer.unwrap() as usize;
+            let brush_idx = prev_brush.unwrap() as usize;
             self.compute_commands(
                 commands,
-                renderer_idx,
-                renderers,
+                brush_idx,
+                brushes,
                 batch_store,
                 ctx.device,
                 ctx.render_pipelines,
@@ -949,22 +949,22 @@ impl RenderCommands {
     pub fn render_commands<'pass, 'resources: 'pass>(
         &self,
         commands: &[RenderCommandId],
-        renderer_idx: usize,
-        renderers: &[&mut dyn Renderer],
+        brush_idx: usize,
+        brushes: &[&mut dyn Brush],
         batch_store: Option<&'resources BatchStore>,
         device: &'resources wgpu::Device,
         render_pipelines: &'resources RenderPipelines,
         resources: &'resources crate::resources::GpuResources,
         bindings: &'resources dyn BindingResolver,
-        stats: &mut [RendererStats],
+        stats: &mut [BrushStats],
         config: &RenderPassConfig,
         gpu_profiler: &'resources GpuProfiler,
         wgpu_pass: &mut wgpu::RenderPass<'pass>,
     ) {
-        let query = gpu_profiler.begin_query(renderers[renderer_idx].name(), wgpu_pass);
+        let query = gpu_profiler.begin_query(brushes[brush_idx].name(), wgpu_pass);
         let start_time = std::time::Instant::now();
-        let stats = &mut stats[renderer_idx];
-        renderers[renderer_idx].render(
+        let stats = &mut stats[brush_idx];
+        brushes[brush_idx].render(
             commands,
             config,
             RenderContext {
@@ -987,21 +987,21 @@ impl RenderCommands {
     pub fn compute_commands<'pass, 'resources: 'pass>(
         &self,
         commands: &[RenderCommandId],
-        renderer_idx: usize,
-        renderers: &[&mut dyn Renderer],
+        brush_idx: usize,
+        brushes: &[&mut dyn Brush],
         batch_store: Option<&'resources BatchStore>,
         device: &'resources wgpu::Device,
         render_pipelines: &'resources RenderPipelines,
         resources: &'resources crate::resources::GpuResources,
         bindings: &'resources dyn BindingResolver,
-        stats: &mut [RendererStats],
+        stats: &mut [BrushStats],
         gpu_profiler: &'resources GpuProfiler,
         wgpu_pass: &mut wgpu::ComputePass<'pass>,
     ) {
-        let query = gpu_profiler.begin_query(renderers[renderer_idx].name(), wgpu_pass);
+        let query = gpu_profiler.begin_query(brushes[brush_idx].name(), wgpu_pass);
         let start_time = std::time::Instant::now();
-        let stats = &mut stats[renderer_idx];
-        renderers[renderer_idx].compute(
+        let stats = &mut stats[brush_idx];
+        brushes[brush_idx].compute(
             commands,
             RenderContext {
                 device,
@@ -1027,6 +1027,6 @@ pub struct PassEncoderContext<'l> {
     pub resources: &'l GpuResources,
     pub bindings: &'l dyn BindingResolver,
     pub render_pipelines: &'l RenderPipelines,
-    pub stats: &'l mut [RendererStats],
+    pub stats: &'l mut [BrushStats],
     pub gpu_profiler: &'l mut wgpu_profiler::GpuProfiler,
 }

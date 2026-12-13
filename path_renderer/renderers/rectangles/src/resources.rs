@@ -1,5 +1,5 @@
 use core::Sides;
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::bitflags::bitflags;
 use core::bytemuck;
 use core::shading::PipelineDefaults;
@@ -8,7 +8,7 @@ use core::wgpu;
 use core::units::LocalRect;
 use core::shading::{GeometryDescriptor, Shaders, Varying, VertexAtribute};
 
-use crate::RectangleRenderer;
+use crate::RectangleBrush;
 
 // Th
 bitflags! {
@@ -117,8 +117,8 @@ impl Rectangles {
         }
     }
 
-    pub fn new_renderer(&self, id: RendererId) -> RectangleRenderer {
-        RectangleRenderer::new(id, self.geometries.clone())
+    pub fn new_brush(&self, id: BrushId) -> RectangleBrush {
+        RectangleBrush::new(id, self.geometries.clone())
     }
 }
 

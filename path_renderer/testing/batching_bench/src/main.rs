@@ -1,7 +1,7 @@
 //! CPU-side batching benchmark.
 //!
-//! Batches `--items` primitives through a handful of renderers and patterns.
-//! The GPU device is wgpu's noop backend: renderers can be constructed, but no
+//! Batches `--items` primitives through a handful of brushes and patterns.
+//! The GPU device is wgpu's noop backend: brushes can be constructed, but no
 //! GPU work or rendering is performed. Only the batching path is measured.
 //!
 //! Example:
@@ -31,11 +31,11 @@ use core::{wgpu, Color, ColorF, Sides};
 use pattern_checkerboard::{Checkerboard, CheckerboardRenderer};
 use pattern_color::SolidColorRenderer;
 use pattern_gradients::{ExtendMode, GradientRenderer, GradientStop, LinearGradientDescriptor};
-use rectangles::{RectangleRenderer, Rectangles};
-use template::{Template, TemplateRenderer};
-use tess::{MeshRenderer, Tessellation};
-use tiling::{RendererOptions as TilingRendererOptions, TileRenderer, Tiling, TilingOptions};
-use wpf::{Wpf, WpfMeshRenderer};
+use rectangles::{RectangleBrush, Rectangles};
+use template::{Template, TemplateBrush};
+use tess::{MeshBrush, Tessellation};
+use tiling::{RendererOptions as TilingRendererOptions, TileBrush, Tiling, TilingOptions};
+use wpf::{Wpf, WpfMeshBrush};
 
 const RENDERERS: usize = 5;
 
@@ -60,11 +60,11 @@ fn main() {
     let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
     let mut shaders = Shaders::new(&device);
 
-    let rectangles = Rectangles::new(&device, &mut shaders).new_renderer(0);
-    let meshes = Tessellation::new(&device, &mut shaders).new_renderer(1);
-    let wpf = Wpf::new(&device, &mut shaders).new_renderer(2);
-    let template = Template::new(&device, &shaders).new_renderer(3);
-    let tiling = Tiling::new(&device, &mut shaders, &TilingOptions::default()).new_renderer(
+    let rectangles = Rectangles::new(&device, &mut shaders).new_brush(0);
+    let meshes = Tessellation::new(&device, &mut shaders).new_brush(1);
+    let wpf = Wpf::new(&device, &mut shaders).new_brush(2);
+    let template = Template::new(&device, &shaders).new_brush(3);
+    let tiling = Tiling::new(&device, &mut shaders, &TilingOptions::default()).new_brush(
         &device,
         &shaders,
         4,
@@ -255,7 +255,7 @@ fn main() {
     let batches = batches as f64 / options.frames as f64;
 
     println!(
-        "batching: {} items/frame, {} renderers, {} patterns, {} measured frames (+{} warmup)",
+        "batching: {} items/frame, {} brushes, {} patterns, {} measured frames (+{} warmup)",
         options.items,
         RENDERERS,
         scene.patterns.len(),
@@ -299,11 +299,11 @@ fn run_frame(
 }
 
 struct Scene {
-    rectangles: RectangleRenderer,
-    meshes: MeshRenderer,
-    wpf: WpfMeshRenderer,
-    template: TemplateRenderer,
-    tiling: TileRenderer,
+    rectangles: RectangleBrush,
+    meshes: MeshBrush,
+    wpf: WpfMeshBrush,
+    template: TemplateBrush,
+    tiling: TileBrush,
     patterns: Vec<BuiltPattern>,
     transforms: Transforms,
     transform_ids: Vec<TransformId>,

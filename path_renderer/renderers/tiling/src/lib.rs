@@ -12,7 +12,7 @@ mod flatten;
 mod simd4;
 
 use core::allocator::frame::{FrameAllocator, FrameVec};
-use core::batching::{RendererId, BatchHandle};
+use core::batching::{BrushId, BatchHandle};
 use core::render_task::RenderTaskAdress;
 use core::wgpu;
 use core::units::{LocalSpace, SurfaceSpace, SurfaceRect};
@@ -321,13 +321,13 @@ impl Tiling {
         }
     }
 
-    pub fn new_renderer(
+    pub fn new_brush(
         &self,
         device: &wgpu::Device,
         shaders: &Shaders,
-        renderer_id: RendererId,
+        brush_id: BrushId,
         options: &RendererOptions,
-    ) -> TileRenderer {
+    ) -> TileBrush {
         let path_desc = GpuBufferDescriptor::Texture {
             format: wgpu::TextureFormat::Rgba32Uint,
             width: 2048,
@@ -350,14 +350,14 @@ impl Tiling {
             ],
         });
 
-        TileRenderer {
-            renderer_id,
+        TileBrush {
+            brush_id,
             tolerance: options.tolerance,
             occlusion: options.occlusion,
             no_opaque_batches: options.no_opaque_batches,
             back_to_front: options.occlusion.cpu || options.occlusion.gpu,
             tiler: crate::tiler::Tiler::new(),
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             geometry: self.geometry,
             mask_instances: None,
             opaque_instances: None,

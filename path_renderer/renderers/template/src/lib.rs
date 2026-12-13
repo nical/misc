@@ -5,7 +5,7 @@ pub extern crate core;
 mod renderer;
 
 pub use renderer::*;
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::wgpu;
 use core::shading::Shaders;
 
@@ -17,7 +17,7 @@ impl Template {
         Template {}
     }
 
-    pub fn new_renderer(&self, renderer_id: RendererId) -> TemplateRenderer {
-        TemplateRenderer::new(renderer_id)
+    pub fn new_brush(&self, brush_id: BrushId) -> TemplateBrush {
+        TemplateBrush::new(brush_id)
     }
 }

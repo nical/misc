@@ -6,7 +6,7 @@ use core::{
 use core::transform::{TransformId, Transforms};
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
-use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex};
+use core::render_pass::{RenderPassContext, BrushId, RenderPassConfig, ZIndex};
 use core::shading::{Shaders, GeometryId, BindGroupLayoutId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::{DrawHelper, usize_range};
 
@@ -88,8 +88,8 @@ struct Draw {
     pipeline_idx: RenderPipelineIndex,
 }
 
-pub struct MsaaStrokeRenderer {
-    renderer_id: RendererId,
+pub struct MsaaStrokeBrush {
+    brush_id: BrushId,
     path_data: FrameVec<PathData>,
     pub tolerance: f32,
 
@@ -103,20 +103,20 @@ pub struct MsaaStrokeRenderer {
     geom_bind_group_layout: BindGroupLayoutId,
 }
 
-impl MsaaStrokeRenderer {
+impl MsaaStrokeBrush {
     pub(crate) fn new(
         device: &wgpu::Device,
-        renderer_id: RendererId,
+        brush_id: BrushId,
         geometry: GeometryId,
         geom_bind_group_layout: BindGroupLayoutId,
     ) -> Self {
-        MsaaStrokeRenderer {
-            renderer_id,
+        MsaaStrokeBrush {
+            brush_id,
             path_data: FrameVec::new_in(FrameAllocator::fallback()),
             tolerance: 0.25,
 
             draws: FrameVec::new_in(FrameAllocator::fallback()),
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             instances: None,
             geometry,
 
@@ -203,11 +203,11 @@ impl MsaaStrokeRenderer {
         let mut instances = worker_data.instances.write(instance_stream, 0);
         self.instances = Some(instance_stream);
 
-        let id = self.renderer_id;
+        let id = self.brush_id;
 
         for pass in passes {
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
-            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+            for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draw_start = self.draws.len() as u32;
@@ -328,7 +328,7 @@ impl MsaaStrokeRenderer {
     }
 }
 
-impl core::Renderer for MsaaStrokeRenderer {
+impl core::Brush for MsaaStrokeBrush {
     fn name(&self) -> &'static str { "msaa-stroke" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

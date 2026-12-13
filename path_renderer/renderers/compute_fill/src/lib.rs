@@ -9,10 +9,10 @@ use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::BatchHandle;
 use core::bytemuck;
 use core::compute_pass::ComputePassContext;
-use core::render_pass::{BuiltRenderPass, RenderCommandId, RendererId};
+use core::render_pass::{BuiltRenderPass, RenderCommandId, BrushId};
 use core::units::SurfaceIntRect;
 use core::wgpu;
-use core::{BindingsId, Color, PrepareContext, RenderContext, Renderer, UploadContext};
+use core::{BindingsId, Color, PrepareContext, RenderContext, Brush, UploadContext};
 use core::gpu::UploadStats;
 
 const WORKGROUP_SIZE: u32 = 8;
@@ -33,7 +33,7 @@ struct Batch {
     first_fill: u32,
 }
 
-/// Shared resources for `ComputeFillRenderer`.
+/// Shared resources for `ComputeFillBrush`.
 pub struct ComputeFill {
     pipeline: wgpu::ComputePipeline,
     target_layout: wgpu::BindGroupLayout,
@@ -112,8 +112,8 @@ impl ComputeFill {
         self.target_format
     }
 
-    pub fn new_renderer(&self, id: RendererId) -> ComputeFillRenderer {
-        ComputeFillRenderer {
+    pub fn new_brush(&self, id: BrushId) -> ComputeFillBrush {
+        ComputeFillBrush {
             batches: BatchHandle::new(id),
             targets: FrameVec::new_in(FrameAllocator::fallback()),
             fill_data: FrameVec::new_in(FrameAllocator::fallback()),
@@ -127,7 +127,7 @@ impl ComputeFill {
     }
 }
 
-pub struct ComputeFillRenderer {
+pub struct ComputeFillBrush {
     batches: BatchHandle<Fill, Batch>,
     /// Targets used this frame. The batch key is the index in this list.
     targets: FrameVec<BindingsId>,
@@ -141,7 +141,7 @@ pub struct ComputeFillRenderer {
     uniform_stride: u32,
 }
 
-impl ComputeFillRenderer {
+impl ComputeFillBrush {
     pub fn begin_frame(&mut self, allocator: FrameAllocator) {
         self.targets = FrameVec::new_in(allocator);
     }
@@ -175,7 +175,7 @@ impl ComputeFillRenderer {
     }
 }
 
-impl Renderer for ComputeFillRenderer {
+impl Brush for ComputeFillBrush {
     fn name(&self) -> &'static str {
         "compute_fill"
     }

@@ -4,9 +4,9 @@ pub extern crate core;
 
 mod renderer;
 
-pub use renderer::SlugRenderer;
+pub use renderer::SlugBrush;
 
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::shading::{
     BindGroupLayout, Binding, BindGroupLayoutId, GeometryDescriptor, GeometryId,
     PipelineDefaults, Shaders, Varying, VertexAtribute,
@@ -85,7 +85,7 @@ impl Slug {
         Slug { geometry, bind_group_layout: bgl }
     }
 
-    pub fn new_renderer(&self, renderer_id: RendererId) -> SlugRenderer {
-        SlugRenderer::new(renderer_id, self.geometry, self.bind_group_layout)
+    pub fn new_brush(&self, brush_id: BrushId) -> SlugBrush {
+        SlugBrush::new(brush_id, self.geometry, self.bind_group_layout)
     }
 }

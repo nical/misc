@@ -1,10 +1,10 @@
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::wgpu;
 use core::shading::{
     GeometryDescriptor, GeometryId, PipelineDefaults, Shaders, Varying, VertexAtribute
 };
 
-use crate::MeshRenderer;
+use crate::MeshBrush;
 
 pub struct Tessellation {
     pub geometry: GeometryId,
@@ -35,8 +35,8 @@ impl Tessellation {
         }
     }
 
-    pub fn new_renderer(&self, renderer_id: RendererId) -> MeshRenderer {
-        MeshRenderer::new(renderer_id, self.geometry)
+    pub fn new_brush(&self, brush_id: BrushId) -> MeshBrush {
+        MeshBrush::new(brush_id, self.geometry)
     }
 
     pub fn geometry(&self) -> GeometryId {

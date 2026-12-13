@@ -15,14 +15,14 @@ pub type Rect = crate::units::SurfaceRect;
 pub type IntRect = crate::units::SurfaceIntRect;
 
 pub type SurfaceIndex = u16;
-pub type RendererId = u16;
+pub type BrushId = u16;
 pub type BatchIndex = u32;
 pub type BatchKey = u64;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BatchId {
     pub index: BatchIndex,
-    pub renderer: RendererId,
+    pub brush: BrushId,
     pub surface: SurfaceIndex,
     pub order_independent: bool,
     pub scissor: Option<ScissorRect>,
@@ -63,7 +63,7 @@ bitflags! {
 }
 
 struct Batch {
-    renderer: RendererId,
+    brush: BrushId,
     index: BatchIndex,
     key: BatchKey,
     rects: BatchRects,
@@ -132,16 +132,16 @@ pub struct OrderedBatcher {
 impl OrderedBatcher {
     fn find_compatible_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
         rect: &Rect,
         scissor: Option<&IntRect>,
         flags: BatchFlags,
     ) -> Option<BatchIndex> {
         let selected = if flags.contains(BatchFlags::NO_OVERLAP) {
-            self.find_no_overlap(renderer, key, rect, flags)
+            self.find_no_overlap(brush, key, rect, flags)
         } else {
-            self.find(renderer, key, rect, scissor, flags)
+            self.find(brush, key, rect, scissor, flags)
         };
 
         if let Some(idx) = selected {
@@ -155,7 +155,7 @@ impl OrderedBatcher {
 
     pub fn add_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         batch_index: BatchIndex,
         key: &BatchKey,
         rect: &Rect,
@@ -166,14 +166,14 @@ impl OrderedBatcher {
             self.lookback.pop_front();
         }
         self.lookback.push_back(Batch {
-            renderer,
+            brush,
             index: batch_index,
             key: *key,
             rects: BatchRects::new(rect, self.allocator.clone()),
             scissor: scissor.cloned(),
         });
         self.batches.push(BatchId {
-            renderer,
+            brush,
             index: batch_index,
             surface: self.pass_idx,
             order_independent: false,
@@ -219,7 +219,7 @@ impl OrderedBatcher {
 
     fn find(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
         rect: &Rect,
         scissor: Option<&IntRect>,
@@ -228,7 +228,7 @@ impl OrderedBatcher {
         let mut selected = None;
         let first_candidate = !flags.contains(BatchFlags::EARLIEST_CANDIDATE);
         for (offset, batch) in self.lookback.iter_mut().enumerate().rev() {
-            if batch.renderer == renderer && *key == batch.key && scissor == batch.scissor.as_ref() {
+            if batch.brush == brush && *key == batch.key && scissor == batch.scissor.as_ref() {
                 selected = Some(offset);
                 if first_candidate {
                     break;
@@ -245,7 +245,7 @@ impl OrderedBatcher {
 
     fn find_no_overlap(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
         rect: &Rect,
         flags: BatchFlags,
@@ -257,7 +257,7 @@ impl OrderedBatcher {
                 break;
             }
 
-            if batch.renderer == renderer && *key == batch.key {
+            if batch.brush == brush && *key == batch.key {
                 selected = Some(offset);
                 if first_candidate {
                     break;
@@ -270,7 +270,7 @@ impl OrderedBatcher {
 }
 
 struct OrderIndependentBatch {
-    renderer: RendererId,
+    brush: BrushId,
     index: BatchIndex,
     key: BatchKey,
     rect: Rect,
@@ -286,17 +286,17 @@ pub struct OrderIndependentBatcher {
 impl OrderIndependentBatcher {
     pub fn find_compatible_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
         rect: &Rect,
         flags: BatchFlags,
     ) -> Option<BatchIndex> {
         if flags.contains(BatchFlags::NO_OVERLAP) {
-            return self.find_no_overlap(renderer, key, rect);
+            return self.find_no_overlap(brush, key, rect);
         }
 
         for batch in self.candidates.iter_mut().rev() {
-            if batch.renderer == renderer && *key == batch.key {
+            if batch.brush == brush && *key == batch.key {
                 batch.rect = batch.rect.union(rect);
                 return Some(batch.index);
             }
@@ -307,7 +307,7 @@ impl OrderIndependentBatcher {
 
     pub fn add_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         index: BatchIndex,
         key: &BatchKey,
         rect: &Rect,
@@ -315,13 +315,13 @@ impl OrderIndependentBatcher {
         _flags: BatchFlags,
     ) {
         self.candidates.push(OrderIndependentBatch {
-            renderer,
+            brush,
             index,
             key: *key,
             rect: *rect,
         });
         self.batches.push(BatchId {
-            renderer,
+            brush,
             index,
             surface: self.pass_idx,
             order_independent: true,
@@ -361,12 +361,12 @@ impl OrderIndependentBatcher {
 
     fn find_no_overlap(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
         rect: &Rect,
     ) -> Option<BatchIndex> {
         for batch in self.candidates.iter_mut().rev() {
-            if batch.renderer == renderer && *key == batch.key && !batch.rect.intersects(rect) {
+            if batch.brush == brush && *key == batch.key && !batch.rect.intersects(rect) {
                 batch.rect = batch.rect.union(rect);
                 return Some(batch.index);
             }
@@ -391,7 +391,7 @@ pub struct Batcher {
 impl Batcher {
     pub fn find_compatible_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
         rect: &Rect,
         flags: BatchFlags,
@@ -403,16 +403,16 @@ impl Batcher {
         };
         if flags.contains(BatchFlags::ORDER_INDEPENDENT) {
             self.order_independent
-                .find_compatible_batch(renderer, key, rect, flags)
+                .find_compatible_batch(brush, key, rect, flags)
         } else {
             self.ordered
-                .find_compatible_batch(renderer, key, rect, scissor, flags)
+                .find_compatible_batch(brush, key, rect, scissor, flags)
         }
     }
 
     pub fn add_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         index: BatchIndex,
         key: &BatchKey,
         rect: &Rect,
@@ -425,24 +425,24 @@ impl Batcher {
         };
         if flags.contains(BatchFlags::ORDER_INDEPENDENT) {
             self.order_independent
-                .add_batch(renderer, index, key, rect, scissor, flags);
+                .add_batch(brush, index, key, rect, scissor, flags);
         } else {
-            self.ordered.add_batch(renderer, index, key, rect, scissor, flags);
+            self.ordered.add_batch(brush, index, key, rect, scissor, flags);
         }
     }
 
     pub fn find_or_add_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         or_add_index: BatchIndex,
         key: &BatchKey,
         rect: &Rect,
         flags: BatchFlags,
     ) -> BatchIndex {
-        if let Some(idx) = self.find_compatible_batch(renderer, key, rect, flags) {
+        if let Some(idx) = self.find_compatible_batch(brush, key, rect, flags) {
             return idx;
         }
-        self.add_batch(renderer, or_add_index, key, rect, flags);
+        self.add_batch(brush, or_add_index, key, rect, flags);
 
         or_add_index
     }
@@ -534,18 +534,18 @@ impl <'l, T, I> BatchRef<'l, T, I> {
     }
 }
 
-/// A helper class for storing batches in a renderer.
+/// A helper class for storing batches in a brush.
 pub struct BatchList<T, I> {
     batches: FrameVec<(FrameVec<T>, RenderPassConfig, I)>,
-    renderer: RendererId,
+    brush: BrushId,
     allocator: FrameAllocator,
 }
 
 impl<T, I> BatchList<T, I> {
-    pub fn new(renderer: RendererId, allocator: FrameAllocator) -> Self {
+    pub fn new(brush: BrushId, allocator: FrameAllocator) -> Self {
         BatchList {
             batches: FrameVec::new_in(allocator.clone()),
-            renderer,
+            brush,
             allocator,
         }
     }
@@ -579,7 +579,7 @@ impl<T, I> BatchList<T, I> {
 
         let new_batch_index = self.batches.len() as u32;
         let batch_index =
-            batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key, aabb, flags);
+            batcher.find_or_add_batch(self.brush, new_batch_index, batch_key, aabb, flags);
 
         if batch_index == new_batch_index {
             self.batches.push((
@@ -603,7 +603,7 @@ impl<T, I> BatchList<T, I> {
     ) {
         let new_batch_index = self.batches.len() as u32;
         let batch_index =
-            batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key);
+            batcher.find_or_add_batch(self.brush, new_batch_index, batch_key);
 
         if batch_index == new_batch_index {
             self.batches.push((
@@ -649,7 +649,7 @@ impl<T, I> BatchList<T, I> {
         &mut self,
         ctx: &mut crate::worker::Context<D>,
         batches: &[BatchId],
-        renderer_id: RendererId,
+        brush_id: BrushId,
         op: &Op,
     )
     where
@@ -661,7 +661,7 @@ impl<T, I> BatchList<T, I> {
         let batches_ptr = self.batches.as_mut_ptr();
         let batches = batches
             .iter()
-            .filter(|batch| batch.renderer == renderer_id)
+            .filter(|batch| batch.brush == brush_id)
             .map(|id| unsafe {
                 (*id, SendPtr::from_ptr(batches_ptr.add(id.index as usize)))
             });
@@ -687,7 +687,7 @@ impl<T, I> BatchList<T, I> {
     pub fn take(&mut self) -> Self {
         BatchList {
             batches: std::mem::replace(&mut self.batches, FrameVec::new_in(self.allocator.clone())),
-            renderer: self.renderer,
+            brush: self.brush,
             allocator: self.allocator.clone(),
         }
     }
@@ -723,12 +723,12 @@ impl BatchStore {
         self.lists.iter().all(|list| list.is_none())
     }
 
-    fn get_or_create<T, I>(&mut self, renderer: RendererId) -> &mut BatchList<T, I>
+    fn get_or_create<T, I>(&mut self, brush: BrushId) -> &mut BatchList<T, I>
     where
         T: 'static + Send,
         I: 'static + Send,
     {
-        let index = renderer as usize;
+        let index = brush as usize;
         if self.lists.len() <= index {
             self.lists.resize_with(index + 1, || None);
         }
@@ -737,7 +737,7 @@ impl BatchStore {
         if slot.is_none() {
             let allocator = self.allocator.clone();
             let list = FrameBox::new_in(
-                BatchList::<T, I>::new(renderer, allocator.clone()),
+                BatchList::<T, I>::new(brush, allocator.clone()),
                 allocator,
             );
             let list: FrameBox<dyn Any + Send> = list;
@@ -750,24 +750,24 @@ impl BatchStore {
             .expect("batch list type mismatch")
     }
 
-    pub fn get<T, I>(&self, renderer: RendererId) -> Option<&BatchList<T, I>>
+    pub fn get<T, I>(&self, brush: BrushId) -> Option<&BatchList<T, I>>
     where
         T: 'static + Send,
         I: 'static + Send,
     {
         self.lists
-            .get(renderer as usize)?
+            .get(brush as usize)?
             .as_ref()?
             .downcast_ref::<BatchList<T, I>>()
     }
 
-    pub fn get_mut<T, I>(&mut self, renderer: RendererId) -> Option<&mut BatchList<T, I>>
+    pub fn get_mut<T, I>(&mut self, brush: BrushId) -> Option<&mut BatchList<T, I>>
     where
         T: 'static + Send,
         I: 'static + Send,
     {
         self.lists
-            .get_mut(renderer as usize)?
+            .get_mut(brush as usize)?
             .as_mut()?
             .downcast_mut::<BatchList<T, I>>()
     }
@@ -779,12 +779,12 @@ impl Default for BatchStore {
     }
 }
 
-/// A stable, typed handle to a renderer's batch list in a [`BatchStore`].
+/// A stable, typed handle to a brush's batch list in a [`BatchStore`].
 ///
 /// The handle is copied into every render pass builder; the actual list lives
 /// in the pass's store.
 pub struct BatchHandle<T, I> {
-    renderer: RendererId,
+    brush: BrushId,
     _marker: PhantomData<fn() -> (T, I)>,
 }
 
@@ -797,15 +797,15 @@ impl<T, I> Clone for BatchHandle<T, I> {
 }
 
 impl<T, I> BatchHandle<T, I> {
-    pub const fn new(renderer: RendererId) -> Self {
+    pub const fn new(brush: BrushId) -> Self {
         BatchHandle {
-            renderer,
+            brush,
             _marker: PhantomData,
         }
     }
 
-    pub const fn renderer(&self) -> RendererId {
-        self.renderer
+    pub const fn brush(&self) -> BrushId {
+        self.brush
     }
 
     #[inline]
@@ -823,7 +823,7 @@ impl<T, I> BatchHandle<T, I> {
     {
         let RenderPassContext { batcher, batch_store, config, .. } = ctx;
         batch_store
-            .get_or_create(self.renderer)
+            .get_or_create(self.brush)
             .add(batcher, *config, batch_key, aabb, flags, or_add, then);
     }
 
@@ -840,7 +840,7 @@ impl<T, I> BatchHandle<T, I> {
     {
         let ComputePassContext { batcher, batch_store } = ctx;
         batch_store
-            .get_or_create(self.renderer)
+            .get_or_create(self.brush)
             .add_compute(batcher, batch_key, or_add, then);
     }
 
@@ -855,7 +855,7 @@ impl<T, I> BatchHandle<T, I> {
         I: 'static + Send,
     {
         store
-            .get::<T, I>(self.renderer)
+            .get::<T, I>(self.brush)
             .expect("batch list is missing from the pass")
             .get(index)
     }
@@ -871,7 +871,7 @@ impl<T, I> BatchHandle<T, I> {
         I: 'static + Send,
     {
         store
-            .get_mut::<T, I>(self.renderer)
+            .get_mut::<T, I>(self.brush)
             .expect("batch list is missing from the pass")
             .get_mut(index)
     }
@@ -885,7 +885,7 @@ impl<T, I> BatchHandle<T, I> {
         I: 'static + Send,
     {
         store
-            .get::<T, I>(self.renderer)
+            .get::<T, I>(self.brush)
             .into_iter()
             .flat_map(|list| list.iter())
     }
@@ -899,7 +899,7 @@ impl<T, I> BatchHandle<T, I> {
         I: 'static + Send,
     {
         store
-            .get_mut::<T, I>(self.renderer)
+            .get_mut::<T, I>(self.brush)
             .into_iter()
             .flat_map(|list| list.iter_mut())
     }
@@ -917,7 +917,7 @@ impl<T, I> BatchHandle<T, I> {
         T: 'static + Send,
         I: 'static + Send,
     {
-        store.get::<T, I>(self.renderer).map_or(0, |list| list.batch_count())
+        store.get::<T, I>(self.brush).map_or(0, |list| list.batch_count())
     }
 
     /// # Safety
@@ -938,15 +938,15 @@ impl<T, I> BatchHandle<T, I> {
         let batches = &pass.batches;
         let list = pass
             .batch_store
-            .get_mut::<T, I>(self.renderer)
+            .get_mut::<T, I>(self.brush)
             .expect("batch list is missing from the pass");
 
-        unsafe { list.par_iter_mut(ctx, batches, self.renderer, op) }
+        unsafe { list.par_iter_mut(ctx, batches, self.brush, op) }
     }
 }
 
 struct ComputeBatch {
-    renderer: RendererId,
+    brush: BrushId,
     index: BatchIndex,
     key: BatchKey,
 }
@@ -972,11 +972,11 @@ impl ComputeBatcher {
 
     fn find_compatible_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         key: &BatchKey,
     ) -> Option<BatchIndex> {
         for batch in self.lookback.iter().rev() {
-            if batch.renderer == renderer && *key == batch.key {
+            if batch.brush == brush && *key == batch.key {
                 return Some(batch.index)
             }
         }
@@ -986,22 +986,22 @@ impl ComputeBatcher {
 
     pub fn find_or_add_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         or_add_index: BatchIndex,
         key: &BatchKey,
     ) -> BatchIndex {
-        if let Some(index) = self.find_compatible_batch(renderer, key) {
+        if let Some(index) = self.find_compatible_batch(brush, key) {
             return index;
         }
 
-        self.add_batch(renderer, or_add_index, key);
+        self.add_batch(brush, or_add_index, key);
 
         or_add_index
     }
 
     fn add_batch(
         &mut self,
-        renderer: RendererId,
+        brush: BrushId,
         index: BatchIndex,
         key: &BatchKey,
     ) {
@@ -1010,13 +1010,13 @@ impl ComputeBatcher {
         }
 
         self.lookback.push_back(ComputeBatch {
-            renderer,
+            brush,
             index,
             key: *key,
         });
 
         self.batches.push(BatchId {
-            renderer,
+            brush,
             index,
             surface: self.pass_idx,
             order_independent: false,
@@ -1073,7 +1073,7 @@ fn test_scenarios(n: usize) -> Vec<(&'static str, Vec<(BatchKey, Rect)>)> {
     scenarios
 }
 
-/// Assigns each item to a batch, like a renderer would. Batches are drawn
+/// Assigns each item to a batch, like a brush would. Batches are drawn
 /// in the order of their index.
 #[cfg(test)]
 fn run_batcher(items: &[(BatchKey, Rect)]) -> Vec<BatchIndex> {

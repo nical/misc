@@ -1,4 +1,4 @@
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::bytemuck;
 use core::gpu::{GpuBufferDescriptor, GpuBufferResources};
 use core::shading::{
@@ -8,7 +8,7 @@ use core::shading::{
 use core::units::LocalRect;
 use core::wgpu;
 
-use crate::VgerRenderer;
+use crate::VgerBrush;
 
 /// Per-instance data sent to the GPU.
 ///
@@ -79,12 +79,12 @@ impl Vger {
         }
     }
 
-    pub fn new_renderer(
+    pub fn new_brush(
         &self,
         device: &wgpu::Device,
         shaders: &Shaders,
-        renderer_id: RendererId,
-    ) -> VgerRenderer {
+        brush_id: BrushId,
+    ) -> VgerBrush {
         let curve_desc = GpuBufferDescriptor::Buffers {
             usages: wgpu::BufferUsages::STORAGE,
             default_alignment: 8, // vec2<f32> = 8 bytes
@@ -100,8 +100,8 @@ impl Vger {
             entries: &[curve_store.as_bind_group_entry(0).unwrap()],
         });
 
-        VgerRenderer::new(
-            renderer_id,
+        VgerBrush::new(
+            brush_id,
             self.geometry,
             self.bind_group_layout,
             curve_store,

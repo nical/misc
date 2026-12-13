@@ -145,30 +145,30 @@ impl TestHarness {
     }
 }
 
-pub trait Renderers {
-    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Renderer>);
+pub trait Brushes {
+    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Brush>);
 }
 
-impl Renderers for () {
-    fn get<'b, 'a: 'b>(&'a mut self, _list: &mut Vec<&'b mut dyn core::Renderer>) {
+impl Brushes for () {
+    fn get<'b, 'a: 'b>(&'a mut self, _list: &mut Vec<&'b mut dyn core::Brush>) {
     }
 }
 
-impl<R0: core::Renderer> Renderers for (R0,) {
-    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Renderer>) {
+impl<R0: core::Brush> Brushes for (R0,) {
+    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Brush>) {
         list.push(&mut self.0);
     }
 }
 
-impl<R0: core::Renderer, R1: core::Renderer> Renderers for (R0, R1) {
-    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Renderer>) {
+impl<R0: core::Brush, R1: core::Brush> Brushes for (R0, R1) {
+    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Brush>) {
         list.push(&mut self.0);
         list.push(&mut self.1);
     }
 }
 
-impl<R0: core::Renderer, R1: core::Renderer, R2: core::Renderer> Renderers for (R0, R1, R2) {
-    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Renderer>) {
+impl<R0: core::Brush, R1: core::Brush, R2: core::Brush> Brushes for (R0, R1, R2) {
+    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Brush>) {
         list.push(&mut self.0);
         list.push(&mut self.1);
         list.push(&mut self.2);
@@ -177,12 +177,12 @@ impl<R0: core::Renderer, R1: core::Renderer, R2: core::Renderer> Renderers for (
 
 pub struct TestData<D, R> {
     pub other: D,
-    pub renderers: R,
+    pub brushes: R,
 }
 
-impl<D, R: Renderers> Renderers for TestData<D, R> {
-    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Renderer>) {
-        self.renderers.get(list);
+impl<D, R: Brushes> Brushes for TestData<D, R> {
+    fn get<'b, 'a: 'b>(&'a mut self, list: &mut Vec<&'b mut dyn core::Brush>) {
+        self.brushes.get(list);
     }
 }
 
@@ -195,7 +195,7 @@ pub struct SinglePassReftest<R> {
     pub requirements: Vec<Reftest>,
 }
 
-impl<R: Renderers> SinglePassReftest<R> {
+impl<R: Brushes> SinglePassReftest<R> {
     pub fn run(mut self, harness: &mut TestHarness) -> Result<(), Reftest> {
         println!("REFTEST {}", self.name);
         let a = Self::run_one(self.a, self.size, &mut harness.instance, &mut self.data);
@@ -226,7 +226,7 @@ impl<R: Renderers> SinglePassReftest<R> {
         result
     }
 
-    fn run_one(image: ReftestImage<R>, size: SurfaceIntSize, instance: &mut Instance, renderers: &mut R) -> Image {
+    fn run_one(image: ReftestImage<R>, size: SurfaceIntSize, instance: &mut Instance, brushes: &mut R) -> Image {
         match image {
             ReftestImage::FromFile(name) => {
                 let decoder = png::Decoder::new(BufReader::new(File::open(&name).unwrap()));
@@ -240,7 +240,7 @@ impl<R: Renderers> SinglePassReftest<R> {
                 }
             }
             ReftestImage::Render(callback) => {
-                Self::run_callback(size, callback, instance, renderers)
+                Self::run_callback(size, callback, instance, brushes)
             }
         }
     }
@@ -249,7 +249,7 @@ impl<R: Renderers> SinglePassReftest<R> {
         size: SurfaceIntSize,
         callback: RenderPassTestCallback<R>,
         instance: &mut Instance,
-        renderers: &mut R,
+        brushes: &mut R,
     ) -> Image {
         let mut frame = instance.begin_frame();
         let mut f32_buffer = frame.f32_buffer.write();
@@ -273,7 +273,7 @@ impl<R: Renderers> SinglePassReftest<R> {
 
         let ctx = pass_builder.ctx();
 
-        callback(ctx, renderers);
+        callback(ctx, brushes);
 
         let mut pass = pass_builder.end();
 
@@ -314,9 +314,9 @@ impl<R: Renderers> SinglePassReftest<R> {
 
         std::mem::drop(f32_buffer);
 
-        let mut renderer_list = Vec::new();
-        renderers.get(&mut renderer_list);
-        instance.render_frame(frame, &[], &[], &mut encoder, &mut renderer_list);
+        let mut brush_list = Vec::new();
+        brushes.get(&mut brush_list);
+        instance.render_frame(frame, &[], &[], &mut encoder, &mut brush_list);
         instance.resolve_gpu_queries(&mut encoder);
 
         instance.queue.submit(Some(encoder.finish()));

@@ -5,7 +5,7 @@ use core::transform::{TransformId, Transforms};
 use core::units::{point, LocalPoint, LocalRect};
 use core::gpu::{GpuBufferWriter, GpuStreamWriter, StreamId};
 use core::batching::{BatchFlags, BatchHandle};
-use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex};
+use core::render_pass::{RenderPassContext, BrushId, RenderPassConfig, ZIndex};
 use core::shading::{GeometryId, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::DrawHelper;
 
@@ -151,8 +151,8 @@ struct Draw {
     pipeline_idx: RenderPipelineIndex,
 }
 
-pub struct MeshRenderer {
-    renderer_id: RendererId,
+pub struct MeshBrush {
+    brush_id: BrushId,
     tessellator: FillTessellator,
     pub tolerance: f32,
 
@@ -161,17 +161,17 @@ pub struct MeshRenderer {
     geometry: GeometryId,
 }
 
-impl MeshRenderer {
+impl MeshBrush {
     pub(crate) fn new(
-        renderer_id: RendererId,
+        brush_id: BrushId,
         geometry: GeometryId,
     ) -> Self {
-        MeshRenderer {
-            renderer_id,
+        MeshBrush {
+            brush_id,
             tessellator: FillTessellator::new(),
             tolerance: 0.25,
 
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             indices: None,
             geometry,
         }
@@ -272,11 +272,11 @@ impl MeshRenderer {
         let mut indices = indices.write(idx_stream, 0);
         self.indices = Some(idx_stream);
 
-        let id = self.renderer_id;
+        let id = self.brush_id;
 
         for pass in passes {
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
-            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+            for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let geom_start = indices.pushed_bytes() / 4;
@@ -415,7 +415,7 @@ impl MeshRenderer {
     }
 }
 
-impl core::Renderer for MeshRenderer {
+impl core::Brush for MeshBrush {
     fn name(&self) -> &'static str { "meshes" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

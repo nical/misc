@@ -9,7 +9,7 @@ use core::{
 };
 use core::shading::{RenderPipelineIndex, RenderPipelineKey};
 use core::batching::{BatchFlags, BatchHandle};
-use core::render_pass::{BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId};
+use core::render_pass::{BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, BrushId};
 use core::gpu::{GpuBufferWriter, StreamId};
 use core::utils::DrawHelper;
 
@@ -30,19 +30,19 @@ pub struct Batch {
     pipeline_idx: Option<RenderPipelineIndex>,
 }
 
-pub struct RectangleRenderer {
+pub struct RectangleBrush {
     batches: BatchHandle<Instance, Batch>,
     pipelines: crate::resources::Geometries,
     instances: Option<StreamId>,
 }
 
-impl RectangleRenderer {
+impl RectangleBrush {
     pub(crate) fn new(
-        renderer_id: RendererId,
+        brush_id: BrushId,
         pipelines: Geometries,
     ) -> Self {
-        RectangleRenderer {
-            batches: BatchHandle::new(renderer_id),
+        RectangleBrush {
+            batches: BatchHandle::new(brush_id),
             pipelines,
             instances: None,
         }
@@ -192,7 +192,7 @@ impl RectangleRenderer {
     }
 }
 
-impl core::Renderer for RectangleRenderer {
+impl core::Brush for RectangleBrush {
     fn name(&self) -> &'static str { "rectangles" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

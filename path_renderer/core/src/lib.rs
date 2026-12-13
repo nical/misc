@@ -229,11 +229,11 @@ pub struct BindingsNamespace(pub(crate) u8);
 impl BindingsNamespace {
     pub const NONE: Self = BindingsNamespace(255);
     pub const EXTERNAL: Self = BindingsNamespace(254);
-    pub const RENDERER: Self = BindingsNamespace(253);
+    pub const BRUSH: Self = BindingsNamespace(253);
     pub const TEMP: Self = BindingsNamespace(252);
 
     fn next(&self) -> Self {
-        assert!(self.0 < Self::RENDERER.0);
+        assert!(self.0 < Self::BRUSH.0);
         BindingsNamespace(self.0 + 1)
     }
 
@@ -274,8 +274,8 @@ impl BindingsId {
     }
 
     #[inline]
-    pub const fn renderer(idx: u16) -> Self {
-        BindingsId::new(BindingsNamespace::RENDERER, idx)
+    pub const fn brush(idx: u16) -> Self {
+        BindingsId::new(BindingsNamespace::BRUSH, idx)
     }
 
     #[inline]
@@ -323,7 +323,7 @@ pub struct RenderContext<'a, 'b> {
     pub resources: &'a resources::GpuResources,
     pub bindings: &'a dyn BindingResolver,
     pub batch_store: Option<&'a batching::BatchStore>,
-    pub stats: &'b mut RendererStats,
+    pub stats: &'b mut BrushStats,
     pub gpu_profiler: &'a wgpu_profiler::GpuProfiler,
 }
 
@@ -366,7 +366,7 @@ pub struct WgpuContext<'l> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct RendererStats {
+pub struct BrushStats {
     pub draw_calls: u32,
     // In bytes.
     pub gpu_data: u32,
@@ -378,13 +378,13 @@ pub struct RendererStats {
     pub render_time: f32,
 }
 
-impl RendererStats {
+impl BrushStats {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
-pub trait Renderer {
+pub trait Brush {
     fn name(&self) -> &'static str;
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]);

@@ -1,12 +1,12 @@
 use core::wgpu;
 use core::shading::{PipelineDefaults, Shaders, VertexBuilder, GeometryId};
 use core::resources::CommonGpuResources;
-use core::render_pass::RendererId;
+use core::render_pass::BrushId;
 use std::sync::Arc;
 
 use tess::{Tessellation};
 
-use crate::StencilAndCoverRenderer;
+use crate::StencilAndCoverBrush;
 
 pub struct StencilAndCover {
     resources: Arc<StencilAndCoverResources>,
@@ -152,10 +152,10 @@ impl StencilAndCover {
         }
     }
 
-    pub fn new_renderer(
+    pub fn new_brush(
         &self,
-        renderer_id: RendererId,
-    ) -> StencilAndCoverRenderer {
-        StencilAndCoverRenderer::new(self.resources.clone(), renderer_id)
+        brush_id: BrushId,
+    ) -> StencilAndCoverBrush {
+        StencilAndCoverBrush::new(self.resources.clone(), brush_id)
     }
 }

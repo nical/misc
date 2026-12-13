@@ -1,11 +1,11 @@
-use core::batching::RendererId;
+use core::batching::BrushId;
 use core::wgpu;
 use core::shading::{
     GeometryDescriptor, BindGroupLayout, Binding, BindGroupLayoutId,
     GeometryId, Shaders, VertexAtribute, PipelineDefaults,
 };
 
-use crate::{MsaaStrokeRenderer, PathData};
+use crate::{MsaaStrokeBrush, PathData};
 
 pub struct MsaaStroke {
     geometry: GeometryId,
@@ -60,8 +60,8 @@ impl MsaaStroke {
         }
     }
 
-    pub fn new_renderer(&self, device: &wgpu::Device, id: RendererId) -> MsaaStrokeRenderer {
-        MsaaStrokeRenderer::new(
+    pub fn new_brush(&self, device: &wgpu::Device, id: BrushId) -> MsaaStrokeBrush {
+        MsaaStrokeBrush::new(
             device,
             id,
             self.geometry,

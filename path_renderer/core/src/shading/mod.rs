@@ -709,7 +709,7 @@ impl VertexBuilder {
 }
 
 // TODO: manage the number of shader configurations so that it remains reasonable
-// while not constraining renderers too much.
+// while not constraining brushes too much.
 // for example we don't want depth and stencil in the tile atlas passes
 // but we should allow the tiling renderer to work in a render pass that has depth
 // and/or stencil enabled (ignoring them).

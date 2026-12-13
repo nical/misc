@@ -1,4 +1,4 @@
-//! Slug renderer implementation: path decomposition, batching, and Renderer trait.
+//! Slug renderer implementation: path decomposition, batching, and Brush trait.
 
 use core::lyon::geom::{CubicBezierSegment, QuadraticBezierSegment};
 use core::lyon::path::PathEvent;
@@ -9,7 +9,7 @@ use core::pattern::BuiltPattern;
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{
-    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId,
+    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, BrushId,
     ZIndex,
 };
 use core::shading::{
@@ -59,8 +59,8 @@ struct GpuResources {
     bind_group: wgpu::BindGroup,
 }
 
-pub struct SlugRenderer {
-    renderer_id: RendererId,
+pub struct SlugBrush {
+    brush_id: BrushId,
     geometry: GeometryId,
     bind_group_layout: BindGroupLayoutId,
 
@@ -75,17 +75,17 @@ pub struct SlugRenderer {
     resources_dirty: bool,
 }
 
-impl SlugRenderer {
+impl SlugBrush {
     pub(crate) fn new(
-        renderer_id: RendererId,
+        brush_id: BrushId,
         geometry: GeometryId,
         bind_group_layout: BindGroupLayoutId,
     ) -> Self {
-        SlugRenderer {
-            renderer_id,
+        SlugBrush {
+            brush_id,
             geometry,
             bind_group_layout,
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             builder: ShapeBuilder::new(),
             instances: FrameVec::new_in(FrameAllocator::fallback()),
             resources: None,
@@ -139,7 +139,7 @@ impl SlugRenderer {
     }
 }
 
-impl core::Renderer for SlugRenderer {
+impl core::Brush for SlugBrush {
     fn name(&self) -> &'static str { "slug" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

@@ -3,9 +3,9 @@ use core::shading::{
     GeometryDescriptor, PipelineDefaults,
     GeometryId, Shaders, VertexAtribute, Varying,
 };
-use core::render_pass::RendererId;
+use core::render_pass::BrushId;
 
-use crate::WpfMeshRenderer;
+use crate::WpfMeshBrush;
 
 pub struct Wpf {
     pub geometry: GeometryId,
@@ -37,8 +37,8 @@ impl Wpf {
         }
     }
 
-    pub fn new_renderer(&self, id: RendererId) -> WpfMeshRenderer {
-        WpfMeshRenderer::new(id, self.geometry)
+    pub fn new_brush(&self, id: BrushId) -> WpfMeshBrush {
+        WpfMeshBrush::new(id, self.geometry)
     }
 }
 

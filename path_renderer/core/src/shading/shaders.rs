@@ -10,9 +10,9 @@ use super::{
 
 /// Generates and manages render pipelines
 ///
-/// Renderers are not required to use this and can use wgpu to build render
+/// Brushes are not required to use this and can use wgpu to build render
 /// pipeliens directly. However, `Shaders` provides a very convenient way to
-/// decouple renderers from patterns.
+/// decouple brushes from patterns.
 ///
 /// A generated render pipeline is described by:
 /// - A geometry (for example: tiling, mesh, rectangle, etc.).
@@ -23,7 +23,7 @@ use super::{
 ///
 /// See also `RenderPipelineKey`.
 ///
-/// This allows renderers to register geometries that automatically work with
+/// This allows brushes to register geometries that automatically work with
 /// various patterns, surface configurations and blend modes without extra work.
 pub struct Shaders {
     sources: ShaderSources,

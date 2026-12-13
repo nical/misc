@@ -6,7 +6,7 @@ use core::gpu::{GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, 
 use core::path::{FillRule, PathEvent};
 use core::pattern::BuiltPattern;
 use core::render_pass::{
-    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId, ZIndex,
+    BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, BrushId, ZIndex,
 };
 use core::render_task::{RenderTask, RenderTaskAdress};
 use core::shading::{BindGroupLayoutId, GeometryId, RenderPipelineIndex, RenderPipelineKey};
@@ -225,9 +225,9 @@ impl BandsBuilder {
     }
 }
 
-pub struct BandsRenderer {
+pub struct BandsBrush {
     #[allow(unused)]
-    renderer_id: RendererId,
+    brush_id: BrushId,
     geometry: GeometryId,
     batches: BatchHandle<Fill, BatchInfo>,
     instances: Option<StreamId>,
@@ -244,9 +244,9 @@ pub struct BandsRenderer {
     index_epoch: u32,
 }
 
-impl BandsRenderer {
+impl BandsBrush {
     pub(crate) fn new(
-        renderer_id: RendererId,
+        brush_id: BrushId,
         geometry: GeometryId,
         bind_group_layout: BindGroupLayoutId,
         curve_store: GpuBufferResources,
@@ -255,10 +255,10 @@ impl BandsRenderer {
     ) -> Self {
         let curve_epoch = curve_store.epoch();
         let index_epoch = index_store.epoch();
-        BandsRenderer {
-            renderer_id,
+        BandsBrush {
+            brush_id,
             geometry,
-            batches: BatchHandle::new(renderer_id),
+            batches: BatchHandle::new(brush_id),
             instances: None,
             builder: BandsBuilder::new(),
             curve_store,
@@ -421,7 +421,7 @@ impl BandsRenderer {
     }
 }
 
-impl core::Renderer for BandsRenderer {
+impl core::Brush for BandsBrush {
     fn name(&self) -> &'static str { "bands" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {

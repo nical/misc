@@ -1,8 +1,8 @@
-//! Compute work that renderers request while preparing a frame.
+//! Compute work that brushes request while preparing a frame.
 //!
-//! A renderer often only knows which compute dispatches it needs, and which
+//! A brush often only knows which compute dispatches it needs, and which
 //! passes consume their results, once it sees all of the frame's passes in
-//! `Renderer::prepare`. It describes the dispatches as requests bounded by
+//! `Brush::prepare`. It describes the dispatches as requests bounded by
 //! the passes they must run after and before, and the instance places them
 //! into compute passes before encoding the frame.
 //!
@@ -15,7 +15,7 @@ use crate::render_pass::RenderCommandId;
 use smallvec::SmallVec;
 use std::ops::Range;
 
-/// Index of a pass in the passes given to `Renderer::prepare`.
+/// Index of a pass in the passes given to `Brush::prepare`.
 pub type RenderPassIndex = usize;
 
 /// Identifies a compute request within a frame.
@@ -24,7 +24,7 @@ pub struct ComputeRequestId(u32);
 
 /// A compute command and the passes it must run between.
 ///
-/// The command is passed to `Renderer::compute` of the renderer it designates.
+/// The command is passed to `Brush::compute` of the brush it designates.
 #[derive(Clone, Debug)]
 pub struct ComputeRequest {
     pub command: RenderCommandId,

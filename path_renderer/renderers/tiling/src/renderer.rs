@@ -1,7 +1,7 @@
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle, BatchId, BatchIndex, BatchStore};
 use core::compute_request::{ComputeRequest, RenderPassIndex};
-use core::render_pass::{BuiltRenderPass, PassKind, RenderCommandId, RenderCommands, RenderPassConfig, RenderPassContext, RendererId, ZIndex};
+use core::render_pass::{BuiltRenderPass, PassKind, RenderCommandId, RenderCommands, RenderPassConfig, RenderPassContext, BrushId, ZIndex};
 use core::shading::{
     GeometryId, BlendMode, PrepareRenderPipelines, RenderPipelineIndex, RenderPipelineKey,
 };
@@ -63,8 +63,8 @@ pub(crate) struct Fill {
     z_index: ZIndex,
 }
 
-pub struct TileRenderer {
-    pub(crate) renderer_id: RendererId,
+pub struct TileBrush {
+    pub(crate) brush_id: BrushId,
     pub tolerance: f32,
     pub(crate) occlusion: Occlusion,
     pub(crate) no_opaque_batches: bool,
@@ -95,7 +95,7 @@ pub struct TileRenderer {
     pub(crate) profile: FrameProfile,
 }
 
-impl TileRenderer {
+impl TileBrush {
     pub fn begin_frame(&mut self) {
         self.mask_instances = None;
         self.opaque_instances = None;
@@ -217,14 +217,14 @@ impl TileRenderer {
                 debug_assert!(pass.config().depth);
             }
             let size = SurfaceIntRect::from_size(pass.surface_size());
-            for batch_id in pass.batches().iter().filter(|batch| batch.renderer == self.renderer_id) {
+            for batch_id in pass.batches().iter().filter(|batch| batch.brush == self.brush_id) {
                 first_consumer.get_or_insert(pass_index);
                 batch_ids.push((pass_index, batch_id.index, size));
             }
         }
 
         if let Some(pass) = first_consumer {
-            let command = RenderCommandId::new(self.renderer_id, 0);
+            let command = RenderCommandId::new(self.brush_id, 0);
             ctx.compute.request(ComputeRequest::new(command).before(pass));
         }
 
@@ -474,9 +474,9 @@ impl TileRenderer {
                 tiles.occlusion.disable();
             }
 
-            let id = self.renderer_id;
+            let id = self.brush_id;
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
-            let batches = batch_ids.iter().filter(|batch| batch.renderer == id);
+            let batches = batch_ids.iter().filter(|batch| batch.brush == id);
             if self.back_to_front {
                 for batch_id in batches.rev() {
                     self.prepare_batch(*batch_id, transforms, &mut tiles, shaders, batch_store);
@@ -820,7 +820,7 @@ const MIN_COMPUTE_CHUNK: usize = 16;
 const CMD_FLAGS_OPAQUE: u8 = 1;
 const CMD_FLAGS_MASKED: u8 = 2;
 
-impl core::Renderer for TileRenderer {
+impl core::Brush for TileBrush {
     fn name(&self) -> &'static str { "tiles" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
