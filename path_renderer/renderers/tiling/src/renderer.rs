@@ -1,3 +1,4 @@
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle, BatchId, BatchIndex, BatchStore};
 use core::compute_request::{ComputeRequest, RenderPassIndex};
 use core::render_pass::{BuiltRenderPass, PassKind, RenderCommandId, RenderCommands, RenderPassConfig, RenderPassContext, RendererId, ZIndex};
@@ -75,8 +76,8 @@ pub struct TileRenderer {
     pub(crate) mask_instances: Option<StreamId>,
     pub(crate) opaque_instances: Option<StreamId>,
 
-    pub path_transfer_ops: Vec<TransferOps>,
-    pub edge_transfer_ops: Vec<TransferOps>,
+    pub path_transfer_ops: FrameVec<TransferOps>,
+    pub edge_transfer_ops: FrameVec<TransferOps>,
 
     pub(crate) resources: TileGpuResources,
     pub parallel: bool,
@@ -196,6 +197,8 @@ impl TileRenderer {
     /// The dispatches produce the instances of all of the frame's tiling
     /// batches, so they are requested before the first pass that draws one.
     fn prepare_compute(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        self.path_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
+        self.edge_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let mut path_store = self.resources.paths.begin_frame(ctx.staging_buffers.clone());
 
         let mut compute = self.compute.take().unwrap();
@@ -435,6 +438,8 @@ impl TileRenderer {
             return;
         }
 
+        self.path_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
+        self.edge_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let transforms = &ctx.transforms;
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
@@ -500,11 +505,13 @@ impl TileRenderer {
         self.occlusion_scratch = std::mem::replace(&mut tiles.occlusion, OcclusionBuffer::disabled());
         std::mem::drop(tiles);
 
-        self.edge_transfer_ops = vec![edge_store.finish()];
-        self.path_transfer_ops = vec![path_store.finish()];
+        self.edge_transfer_ops.push(edge_store.finish());
+        self.path_transfer_ops.push(path_store.finish());
     }
 
     pub fn prepare_parallel(&mut self, prep_ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        self.path_transfer_ops = FrameVec::new_in(prep_ctx.allocator.clone());
+        self.edge_transfer_ops = FrameVec::new_in(prep_ctx.allocator.clone());
         struct WorkerData {
             tiler: Tiler,
             edges: GpuBuffer,
@@ -858,6 +865,12 @@ impl core::Renderer for TileRenderer {
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
         self.upload(ctx)
+    }
+
+    fn end_frame(&mut self) {
+        let allocator = FrameAllocator::fallback();
+        self.path_transfer_ops = FrameVec::new_in(allocator.clone());
+        self.edge_transfer_ops = FrameVec::new_in(allocator);
     }
 
     fn compute<'pass, 'resources: 'pass, 'tmp>(

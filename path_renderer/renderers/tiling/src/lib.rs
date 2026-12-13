@@ -11,6 +11,7 @@ pub mod occlusion;
 mod flatten;
 mod simd4;
 
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{RendererId, BatchHandle};
 use core::render_task::RenderTaskAdress;
 use core::wgpu;
@@ -370,8 +371,8 @@ impl Tiling {
                 edges: edge_store,
             },
 
-            path_transfer_ops: Vec::new(),
-            edge_transfer_ops: Vec::new(),
+            path_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
+            edge_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
             parallel: false,
 
             mask_tiles_scratch: Vec::new(),
