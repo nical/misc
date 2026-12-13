@@ -2,9 +2,9 @@
 
 pub extern crate core;
 
-mod renderer;
+mod brush;
 
-pub use renderer::*;
+pub use brush::*;
 use core::batching::BrushId;
 use core::wgpu;
 use core::shading::Shaders;

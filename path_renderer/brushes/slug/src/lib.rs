@@ -2,9 +2,9 @@
 
 pub extern crate core;
 
-mod renderer;
+mod brush;
 
-pub use renderer::SlugBrush;
+pub use brush::SlugBrush;
 
 use core::batching::BrushId;
 use core::shading::{

@@ -3,7 +3,7 @@
 pub extern crate core;
 pub use core::lyon;
 
-mod renderer;
+mod brush;
 mod compute;
 mod cpu_profile;
 pub mod tiler;
@@ -19,7 +19,7 @@ use core::units::{LocalSpace, SurfaceSpace, SurfaceRect};
 use core::gpu::{GpuBufferDescriptor, GpuBufferResources};
 use core::shading::{Shaders, PipelineDefaults, GeometryDescriptor, GeometryId, BindGroupLayout, BindGroupLayoutId, Binding, Varying, VertexAtribute};
 
-pub use renderer::*;
+pub use brush::*;
 pub use compute::ComputeTilingOptions;
 
 pub use core::lyon::lyon_tessellation::FillRule;

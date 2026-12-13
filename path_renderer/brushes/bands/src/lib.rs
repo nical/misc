@@ -1,9 +1,9 @@
 pub extern crate core;
 
-mod renderer;
+mod brush;
 mod resources;
 
-pub use renderer::*;
+pub use brush::*;
 pub use resources::*;
 
 #[derive(Copy, Clone, Debug)]

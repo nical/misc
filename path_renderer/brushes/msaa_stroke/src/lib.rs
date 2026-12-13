@@ -1,7 +1,7 @@
 #![allow(exported_private_dependencies)]
 
-mod renderer;
+mod brush;
 mod resources;
 
-pub use renderer::*;
+pub use brush::*;
 pub use resources::*;

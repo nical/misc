@@ -1,8 +1,8 @@
 pub extern crate core;
 
 mod path_scanner;
-mod renderer;
+mod brush;
 mod resources;
 
-pub use renderer::*;
+pub use brush::*;
 pub use resources::*;
