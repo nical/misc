@@ -16,6 +16,7 @@ use core::{
 };
 use core::units::{point, LocalRect, LocalToSurfaceTransform, Point, SurfaceRect};
 use core::shading::{BlendMode, ShaderPatternId, GeometryId, RenderPipelineIndex, RenderPipelineKey};
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::shape::{Circle, FilledPath};
 use core::render_pass::{RenderPassContext, RendererId, ZIndex};
@@ -147,13 +148,12 @@ impl std::ops::AddAssign<Self> for Stats {
 }
 
 pub struct StencilAndCoverRenderer {
-    commands: Vec<Fill>,
     renderer_id: RendererId,
     stencil_vertices: Option<StreamId>,
     stencil_indices: Option<StreamId>,
     cover_indices: Option<StreamId>,
-    draws: Vec<Draw>,
-    parallel_draws: Vec<Vec<Draw>>,
+    draws: FrameVec<Draw>,
+    parallel_draws: FrameVec<FrameVec<Draw>>,
     batches: BatchHandle<Fill, BatchInfo>,
     cover_geometry: GeometryId,
     pub stats: Stats,
@@ -172,13 +172,12 @@ impl StencilAndCoverRenderer {
         renderer_id: RendererId,
     ) -> Self {
         StencilAndCoverRenderer {
-            commands: Vec::new(),
             renderer_id,
             stencil_vertices: None,
             stencil_indices: None,
             cover_indices: None,
-            draws: Vec::new(),
-            parallel_draws: Vec::new(),
+            draws: FrameVec::new_in(FrameAllocator::fallback()),
+            parallel_draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(renderer_id),
             cover_geometry: shared.cover_geometry,
             stats: Stats {
@@ -198,7 +197,6 @@ impl StencilAndCoverRenderer {
     }
 
     pub fn begin_frame(&mut self) {
-        self.commands.clear();
         self.draws.clear();
         self.stencil_vertices = None;
         self.stencil_indices = None;
@@ -282,6 +280,7 @@ impl StencilAndCoverRenderer {
             return;
         }
 
+        self.draws = FrameVec::new_in(ctx.allocator.clone());
         let transforms = &ctx.transforms;
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
@@ -362,17 +361,14 @@ impl StencilAndCoverRenderer {
         }
 
         struct StencilWorkerData {
-            draws: Vec<Draw>,
+            draws: FrameVec<Draw>,
             stats: Stats,
         }
 
         let mut worker_data = Vec::new();
         let num_workers = prep_ctx.workers.num_workers();
         for _ in 0..num_workers {
-            let mut draws = self.parallel_draws.pop().unwrap_or_else(|| {
-                Vec::with_capacity(64)
-            });
-            draws.clear();
+            let draws = FrameVec::with_capacity_in(64, prep_ctx.allocator.clone());
             worker_data.push(StencilWorkerData {
                 draws,
                 stats: Stats::default(),
@@ -761,6 +757,16 @@ impl core::Renderer for StencilAndCoverRenderer {
         } else {
             self.prepare_single_thread(ctx, passes);
         }
+    }
+
+    fn end_frame(&mut self) {
+        // Replace this frame's allocator with a fallback one before the frame
+        // ends and all frame allocators must be retired. The allocator will
+        // be set again next frame so we never actually allocate via the fallback
+        // allocator.
+        // TODO: That's a bit hacky.
+        self.draws = FrameVec::new_in(FrameAllocator::fallback());
+        self.parallel_draws = FrameVec::new_in(FrameAllocator::fallback());
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
