@@ -198,7 +198,7 @@ impl RenderPassBuilder {
             z_indices: ZIndices::default(),
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),
-            batcher: Batcher::new(),
+            batcher: Batcher::new_in(allocator.clone()),
             batch_store: BatchStore::new(allocator),
             render_task: RenderTaskAdress::NONE,
         }

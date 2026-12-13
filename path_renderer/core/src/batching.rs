@@ -75,14 +75,14 @@ const MAX_BATCH_ITEM_RECTS: usize = 64;
 
 struct BatchRects {
     batch: Rect,
-    items: Vec<Rect>,
+    items: FrameVec<Rect>,
 }
 
 impl BatchRects {
-    fn new(rect: &Rect) -> Self {
+    fn new(rect: &Rect, allocator: FrameAllocator) -> Self {
         BatchRects {
             batch: *rect,
-            items: Vec::new(),
+            items: FrameVec::new_in(allocator),
         }
     }
 
@@ -124,8 +124,9 @@ impl BatchRects {
 
 pub struct OrderedBatcher {
     lookback: VecDeque<Batch>,
-    batches: Vec<BatchId>,
+    batches: FrameVec<BatchId>,
     pass_idx: SurfaceIndex,
+    allocator: FrameAllocator,
 }
 
 impl OrderedBatcher {
@@ -168,7 +169,7 @@ impl OrderedBatcher {
             renderer,
             index: batch_index,
             key: *key,
-            rects: BatchRects::new(rect),
+            rects: BatchRects::new(rect, self.allocator.clone()),
             scissor: scissor.cloned(),
         });
         self.batches.push(BatchId {
@@ -199,11 +200,20 @@ impl OrderedBatcher {
         Self::with_lookback(64)
     }
 
+    pub fn new_in(allocator: FrameAllocator) -> Self {
+        Self::with_lookback_in(64, allocator)
+    }
+
     pub fn with_lookback(lookback_limit: usize) -> Self {
+        Self::with_lookback_in(lookback_limit, FrameAllocator::fallback())
+    }
+
+    pub fn with_lookback_in(lookback_limit: usize, allocator: FrameAllocator) -> Self {
         OrderedBatcher {
             lookback: VecDeque::with_capacity(lookback_limit),
-            batches: Vec::new(),
+            batches: FrameVec::new_in(allocator.clone()),
             pass_idx: 0,
+            allocator,
         }
     }
 
@@ -267,9 +277,9 @@ struct OrderIndependentBatch {
 }
 
 pub struct OrderIndependentBatcher {
-    candidates: Vec<OrderIndependentBatch>,
-    batches: Vec<BatchId>,
-    splits: Vec<usize>,
+    candidates: FrameVec<OrderIndependentBatch>,
+    batches: FrameVec<BatchId>,
+    splits: FrameVec<usize>,
     pass_idx: SurfaceIndex,
 }
 
@@ -337,10 +347,14 @@ impl OrderIndependentBatcher {
     }
 
     pub fn new() -> Self {
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
         OrderIndependentBatcher {
-            batches: Vec::new(),
-            candidates: Vec::new(),
-            splits: Vec::new(),
+            batches: FrameVec::new_in(allocator.clone()),
+            candidates: FrameVec::new_in(allocator.clone()),
+            splits: FrameVec::new_in(allocator),
             pass_idx: 0,
         }
     }
@@ -460,14 +474,18 @@ impl Batcher {
     }
 
     pub fn new() -> Self {
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
         use crate::units::point;
         let max_rect = SurfaceIntRect {
             min: SurfaceIntPoint::new(i32::MIN, i32::MIN),
             max: SurfaceIntPoint::new(i32::MAX, i32::MAX),
         };
         Batcher {
-            ordered: OrderedBatcher::new(),
-            order_independent: OrderIndependentBatcher::new(),
+            ordered: OrderedBatcher::new_in(allocator.clone()),
+            order_independent: OrderIndependentBatcher::new_in(allocator),
             view_port: Rect {
                 min: point(f32::MIN, f32::MIN),
                 max: point(f32::MAX, f32::MAX),
@@ -935,15 +953,19 @@ struct ComputeBatch {
 
 pub struct ComputeBatcher {
     lookback: VecDeque<ComputeBatch>,
-    batches: Vec<BatchId>,
+    batches: FrameVec<BatchId>,
     pass_idx: SurfaceIndex,
 }
 
 impl ComputeBatcher {
     pub fn new() -> Self {
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
         ComputeBatcher {
             lookback: VecDeque::with_capacity(64),
-            batches: Vec::new(),
+            batches: FrameVec::new_in(allocator),
             pass_idx: 0,
         }
     }
