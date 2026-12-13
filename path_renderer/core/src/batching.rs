@@ -1,7 +1,9 @@
 use bitflags::bitflags;
+use std::any::Any;
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 
-use crate::render_pass::RenderPassContext;
+use crate::render_pass::{BuiltRenderPass, RenderPassContext};
 use crate::compute_pass::ComputePassContext;
 use crate::render_task::{RenderTaskAdress, RenderTask};
 use crate::units::{SurfaceIntPoint, SurfaceIntRect, SurfaceVector};
@@ -530,16 +532,17 @@ impl<T, I> BatchList<T, I> {
 
     pub fn add(
         &mut self,
-        ctx: &mut RenderPassContext,
+        batcher: &mut Batcher,
+        config: RenderPassConfig,
         batch_key: &BatchKey,
         aabb: &Rect,
         mut flags: BatchFlags,
         or_add: &mut impl FnMut() -> I,
         then: &mut impl FnMut(BatchRef<T, I>, &RenderTask),
     ) {
-        let mut skip_scissor = !ctx.batcher.may_need_scissor;
-        skip_scissor = skip_scissor ||flags.contains(BatchFlags::NEED_SCISSOR_RECT)
-            && ctx.batcher.view.bounds.contains_box(&aabb);
+        let mut skip_scissor = !batcher.may_need_scissor;
+        skip_scissor = skip_scissor || flags.contains(BatchFlags::NEED_SCISSOR_RECT)
+            && batcher.view.bounds.contains_box(aabb);
         if skip_scissor {
             flags.remove(BatchFlags::NEED_SCISSOR_RECT);
         }
@@ -547,8 +550,8 @@ impl<T, I> BatchList<T, I> {
         // TODO: using the intersection with the viewport isn't quite correct in
         // the case of stencil and cover because while the cover geometry can be
         // clipped exactly, the stencil geometry may extend out of it.
-        let clipped_aabb = aabb.intersection_unchecked(&ctx.batcher.view_port)
-            .translate(ctx.batcher.view.offset);
+        let clipped_aabb = aabb.intersection_unchecked(&batcher.view_port)
+            .translate(batcher.view.offset);
 
         if clipped_aabb.is_empty() {
             return;
@@ -556,27 +559,27 @@ impl<T, I> BatchList<T, I> {
 
         let new_batch_index = self.batches.len() as u32;
         let batch_index =
-            ctx.batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key, &aabb, flags);
+            batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key, aabb, flags);
 
         if batch_index == new_batch_index {
-            self.batches.push((Vec::with_capacity(32), ctx.config, or_add()));
+            self.batches.push((Vec::with_capacity(32), config, or_add()));
         }
 
         let b = &mut self.batches[batch_index as usize];
 
-        then(BatchRef { inner: b }, &ctx.batcher.view);
+        then(BatchRef { inner: b }, &batcher.view);
     }
 
     pub fn add_compute(
         &mut self,
-        ctx: &mut ComputePassContext,
+        batcher: &mut ComputeBatcher,
         batch_key: &BatchKey,
         or_add: &mut impl FnMut() -> I,
         then: &mut impl FnMut(BatchRef<T, I>),
     ) {
         let new_batch_index = self.batches.len() as u32;
         let batch_index =
-            ctx.batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key);
+            batcher.find_or_add_batch(self.renderer, new_batch_index, batch_key);
 
         if batch_index == new_batch_index {
             self.batches.push((Vec::with_capacity(32), RenderPassConfig::compute(), or_add()));
@@ -612,7 +615,7 @@ impl<T, I> BatchList<T, I> {
     pub unsafe fn par_iter_mut<D, Op>(
         &mut self,
         ctx: &mut crate::worker::Context<D>,
-        pass: &crate::render_pass::BuiltRenderPass,
+        batches: &[BatchId],
         renderer_id: RendererId,
         op: &Op,
     )
@@ -623,8 +626,7 @@ impl<T, I> BatchList<T, I> {
         Op: Fn(&mut crate::worker::Context<D>, BatchId, &[T], &RenderPassConfig, &mut I) + Send + Sync,
     {
         let batches_ptr = self.batches.as_mut_ptr();
-        let batches = pass
-            .batches()
+        let batches = batches
             .iter()
             .filter(|batch| batch.renderer == renderer_id)
             .map(|id| unsafe {
@@ -654,6 +656,248 @@ impl<T, I> BatchList<T, I> {
             batches: std::mem::take(&mut self.batches),
             renderer: self.renderer,
         }
+    }
+}
+
+/// Type-erased storage for the batch lists of a single render pass.
+///
+/// Batch ids are local to a pass, so all of the mutable batch data can live
+/// here until the pass is encoded. Parallel pass builders each have their own
+/// store and therefore never touch each other's lists.
+pub struct BatchStore {
+    lists: Vec<Option<Box<dyn Any + Send>>>,
+}
+
+impl BatchStore {
+    pub fn new() -> Self {
+        BatchStore { lists: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.lists.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lists.iter().all(|list| list.is_none())
+    }
+
+    fn get_or_create<T, I>(
+        &mut self,
+        renderer: RendererId,
+        create: impl FnOnce() -> BatchList<T, I>,
+    ) -> &mut BatchList<T, I>
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        let index = renderer as usize;
+        if self.lists.len() <= index {
+            self.lists.resize_with(index + 1, || None);
+        }
+
+        let slot = &mut self.lists[index];
+        if slot.is_none() {
+            *slot = Some(Box::new(create()));
+        }
+
+        slot.as_mut()
+            .unwrap()
+            .downcast_mut::<BatchList<T, I>>()
+            .expect("batch list type mismatch")
+    }
+
+    pub fn get<T, I>(&self, renderer: RendererId) -> Option<&BatchList<T, I>>
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        self.lists
+            .get(renderer as usize)?
+            .as_ref()?
+            .downcast_ref::<BatchList<T, I>>()
+    }
+
+    pub fn get_mut<T, I>(&mut self, renderer: RendererId) -> Option<&mut BatchList<T, I>>
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        self.lists
+            .get_mut(renderer as usize)?
+            .as_mut()?
+            .downcast_mut::<BatchList<T, I>>()
+    }
+}
+
+impl Default for BatchStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A stable, typed handle to a renderer's batch list in a [`BatchStore`].
+///
+/// The handle is copied into every render pass builder; the actual list lives
+/// in the pass's store.
+pub struct BatchHandle<T, I> {
+    renderer: RendererId,
+    _marker: PhantomData<fn() -> (T, I)>,
+}
+
+impl<T, I> Copy for BatchHandle<T, I> {}
+
+impl<T, I> Clone for BatchHandle<T, I> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, I> BatchHandle<T, I> {
+    pub const fn new(renderer: RendererId) -> Self {
+        BatchHandle {
+            renderer,
+            _marker: PhantomData,
+        }
+    }
+
+    pub const fn renderer(&self) -> RendererId {
+        self.renderer
+    }
+
+    #[inline]
+    pub fn add(
+        &self,
+        ctx: &mut RenderPassContext,
+        batch_key: &BatchKey,
+        aabb: &Rect,
+        flags: BatchFlags,
+        or_add: &mut impl FnMut() -> I,
+        then: &mut impl FnMut(BatchRef<T, I>, &RenderTask),
+    ) where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        let RenderPassContext { batcher, batch_store, config, .. } = ctx;
+        batch_store
+            .get_or_create(self.renderer, || BatchList::new(self.renderer))
+            .add(batcher, *config, batch_key, aabb, flags, or_add, then);
+    }
+
+    #[inline]
+    pub fn add_compute(
+        &self,
+        ctx: &mut ComputePassContext,
+        batch_key: &BatchKey,
+        or_add: &mut impl FnMut() -> I,
+        then: &mut impl FnMut(BatchRef<T, I>),
+    ) where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        let ComputePassContext { batcher, batch_store } = ctx;
+        batch_store
+            .get_or_create(self.renderer, || BatchList::new(self.renderer))
+            .add_compute(batcher, batch_key, or_add, then);
+    }
+
+    #[inline]
+    pub fn get<'a>(
+        &self,
+        store: &'a BatchStore,
+        index: BatchIndex,
+    ) -> (&'a [T], &'a RenderPassConfig, &'a I)
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        store
+            .get::<T, I>(self.renderer)
+            .expect("batch list is missing from the pass")
+            .get(index)
+    }
+
+    #[inline]
+    pub fn get_mut<'a>(
+        &self,
+        store: &'a mut BatchStore,
+        index: BatchIndex,
+    ) -> (&'a mut Vec<T>, &'a RenderPassConfig, &'a mut I)
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        store
+            .get_mut::<T, I>(self.renderer)
+            .expect("batch list is missing from the pass")
+            .get_mut(index)
+    }
+
+    pub fn iter<'a>(
+        &self,
+        store: &'a BatchStore,
+    ) -> impl Iterator<Item = (&'a Vec<T>, &'a RenderPassConfig, &'a I)> + 'a
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        store
+            .get::<T, I>(self.renderer)
+            .into_iter()
+            .flat_map(|list| list.iter())
+    }
+
+    pub fn iter_mut<'a>(
+        &self,
+        store: &'a mut BatchStore,
+    ) -> impl Iterator<Item = (&'a mut Vec<T>, &'a RenderPassConfig, &'a mut I)> + 'a
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        store
+            .get_mut::<T, I>(self.renderer)
+            .into_iter()
+            .flat_map(|list| list.iter_mut())
+    }
+
+    pub fn is_empty(&self, store: &BatchStore) -> bool
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        self.iter(store).next().is_none()
+    }
+
+    pub fn batch_count(&self, store: &BatchStore) -> usize
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+    {
+        store.get::<T, I>(self.renderer).map_or(0, |list| list.batch_count())
+    }
+
+    /// # Safety
+    ///
+    /// batch ids in the render pass must appear at most once.
+    #[allow(private_bounds)]
+    pub unsafe fn par_iter_mut<D, Op>(
+        &self,
+        pass: &mut BuiltRenderPass,
+        ctx: &mut crate::worker::Context<D>,
+        op: &Op,
+    ) where
+        D: crate::worker::WorkerData,
+        I: Send + Sync + 'static,
+        T: Send + 'static,
+        Op: Fn(&mut crate::worker::Context<D>, BatchId, &[T], &RenderPassConfig, &mut I) + Send + Sync,
+    {
+        let batches = &pass.batches;
+        let list = pass
+            .batch_store
+            .get_mut::<T, I>(self.renderer)
+            .expect("batch list is missing from the pass");
+
+        unsafe { list.par_iter_mut(ctx, batches, self.renderer, op) }
     }
 }
 
@@ -804,6 +1048,20 @@ fn run_batcher(items: &[(BatchKey, Rect)]) -> Vec<BatchIndex> {
         }
         idx
     }).collect()
+}
+
+#[test]
+fn batch_stores_are_isolated_per_pass() {
+    let mut a = BatchStore::new();
+    let mut b = BatchStore::new();
+
+    a.get_or_create(0, || BatchList::<u32, u32>::new(0))
+        .batches
+        .push((vec![1, 2], RenderPassConfig::default(), 3));
+
+    assert_eq!(a.get::<u32, u32>(0).unwrap().get(0).0, &[1, 2]);
+    assert!(b.get::<u32, u32>(0).is_none());
+    assert!(b.is_empty());
 }
 
 #[test]

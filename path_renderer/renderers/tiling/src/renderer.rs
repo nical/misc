@@ -1,4 +1,4 @@
-use core::batching::{BatchFlags, BatchId, BatchIndex, BatchList};
+use core::batching::{BatchFlags, BatchHandle, BatchId, BatchIndex, BatchStore};
 use core::compute_request::{ComputeRequest, RenderPassIndex};
 use core::render_pass::{BuiltRenderPass, PassKind, RenderCommandId, RenderCommands, RenderPassConfig, RenderPassContext, RendererId, ZIndex};
 use core::shading::{
@@ -70,7 +70,7 @@ pub struct TileRenderer {
     pub(crate) back_to_front: bool,
     pub(crate) tiler: Tiler,
 
-    pub(crate) batches: BatchList<Fill, BatchInfo>,
+    pub(crate) batches: BatchHandle<Fill, BatchInfo>,
     pub(crate) geometry: GeometryId,
     pub(crate) mask_instances: Option<StreamId>,
     pub(crate) opaque_instances: Option<StreamId>,
@@ -96,7 +96,6 @@ pub struct TileRenderer {
 
 impl TileRenderer {
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.mask_instances = None;
         self.opaque_instances = None;
         self.path_transfer_ops.clear();
@@ -111,7 +110,7 @@ impl TileRenderer {
     }
 
     pub fn fill_path<P: Into<FilledPath>>(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: P,
@@ -121,7 +120,7 @@ impl TileRenderer {
     }
 
     pub fn fill_surface(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         pattern: BuiltPattern,
@@ -130,7 +129,7 @@ impl TileRenderer {
     }
 
     fn fill_shape(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         shape: Shape,
@@ -196,7 +195,7 @@ impl TileRenderer {
     ///
     /// The dispatches produce the instances of all of the frame's tiling
     /// batches, so they are requested before the first pass that draws one.
-    fn prepare_compute(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare_compute(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         let mut path_store = self.resources.paths.begin_frame(ctx.staging_buffers.clone());
 
         let mut compute = self.compute.take().unwrap();
@@ -205,7 +204,7 @@ impl TileRenderer {
         compute.input.staging = Some(ctx.staging_buffers.clone());
 
         // Render pass batches in drawing order, with the size of their target.
-        let mut batch_ids = Vec::new();
+        let mut batch_ids: Vec<(usize, BatchIndex, SurfaceIntRect)> = Vec::new();
         let mut first_consumer: Option<RenderPassIndex> = None;
         for (pass_index, pass) in passes.iter().enumerate() {
             if pass.kind() != PassKind::Render {
@@ -217,7 +216,7 @@ impl TileRenderer {
             let size = SurfaceIntRect::from_size(pass.surface_size());
             for batch_id in pass.batches().iter().filter(|batch| batch.renderer == self.renderer_id) {
                 first_consumer.get_or_insert(pass_index);
-                batch_ids.push((batch_id.index, size));
+                batch_ids.push((pass_index, batch_id.index, size));
             }
         }
 
@@ -230,13 +229,13 @@ impl TileRenderer {
         self.edge_transfer_ops.clear();
 
         if self.parallel && ctx.workers.num_workers() > 1 {
-            self.bin_compute_parallel(ctx, &batch_ids, &path_store, &mut compute);
+            self.bin_compute_parallel(ctx, &batch_ids, passes, &path_store, &mut compute);
         } else {
             let mut paths = path_store.write();
-            for &(batch_index, size) in &batch_ids {
+            for &(pass_index, batch_index, size) in &batch_ids {
                 let first_path = compute.input.paths.len();
                 self.tiler.begin_target(size);
-                let (fills, _, _) = self.batches.get(batch_index);
+                let (fills, _, _) = self.batches.get(passes[pass_index].batch_store(), batch_index);
                 for fill in fills {
                     Self::bin_fill_compute(
                         &mut self.tiler,
@@ -248,7 +247,7 @@ impl TileRenderer {
                         &mut compute.input,
                     );
                 }
-                self.end_compute_batch(ctx, batch_index, first_path, &mut compute.input);
+                self.end_compute_batch(ctx, passes[pass_index].batch_store_mut(), batch_index, first_path, &mut compute.input);
             }
         }
 
@@ -259,7 +258,8 @@ impl TileRenderer {
     fn bin_compute_parallel(
         &mut self,
         ctx: &mut PrepareContext,
-        batch_ids: &[(BatchIndex, SurfaceIntRect)],
+        batch_ids: &[(usize, BatchIndex, SurfaceIntRect)],
+        passes: &mut [BuiltRenderPass],
         path_store: &GpuBuffer,
         compute: &mut ComputeTiling,
     ) {
@@ -286,15 +286,18 @@ impl TileRenderer {
 
         // Enough chunks per worker to balance the load between paths of
         // different sizes, and big enough to amortize the per-chunk costs.
-        let total_fills: usize = batch_ids.iter().map(|(b, _)| self.batches.get(*b).0.len()).sum();
+        let total_fills: usize = batch_ids
+            .iter()
+            .map(|(pass_index, b, _)| self.batches.get(passes[*pass_index].batch_store(), *b).0.len())
+            .sum();
         let chunk_size = (total_fills / (num_workers * 8)).max(MIN_COMPUTE_CHUNK);
 
         let mut chunks = Vec::new();
         // Index of each batch's first chunk, and one past the last batch.
         let mut batch_chunks = Vec::with_capacity(batch_ids.len() + 1);
-        for &(batch_index, target) in batch_ids {
+        for &(pass_index, batch_index, target) in batch_ids {
             batch_chunks.push(chunks.len());
-            let (fills, _, _) = self.batches.get(batch_index);
+            let (fills, _, _) = self.batches.get(passes[pass_index].batch_store(), batch_index);
             for fills in fills.chunks(chunk_size) {
                 let mut output = scratch.pop().unwrap_or_else(ComputeTilingInput::new);
                 output.copy_options(&compute.input);
@@ -329,12 +332,12 @@ impl TileRenderer {
         }
 
         let mut outputs: Vec<ComputeTilingInput> = chunks.into_iter().map(|c| c.output).collect();
-        for (i, &(batch_index, _)) in batch_ids.iter().enumerate() {
+        for (i, &(pass_index, batch_index, _)) in batch_ids.iter().enumerate() {
             let first_path = compute.input.paths.len();
             for output in &mut outputs[batch_chunks[i]..batch_chunks[i + 1]] {
                 compute.input.append(output);
             }
-            self.end_compute_batch(ctx, batch_index, first_path, &mut compute.input);
+            self.end_compute_batch(ctx, passes[pass_index].batch_store_mut(), batch_index, first_path, &mut compute.input);
         }
 
         outputs.append(&mut scratch);
@@ -388,6 +391,7 @@ impl TileRenderer {
     fn end_compute_batch(
         &mut self,
         ctx: &mut PrepareContext,
+        batch_store: &mut BatchStore,
         batch_index: BatchIndex,
         first_path: usize,
         input: &mut ComputeTilingInput,
@@ -397,7 +401,7 @@ impl TileRenderer {
         };
 
         let shaders = &mut ctx.workers.data().pipelines;
-        let (_, surface, info) = self.batches.get_mut(batch_index);
+        let (_, surface, info) = self.batches.get_mut(batch_store, batch_index);
         let draw_config = surface.draw_config(true, None);
         info.compute_batch = Some(ranges.index);
         if !ranges.opaque.is_empty() {
@@ -426,8 +430,8 @@ impl TileRenderer {
         }
     }
 
-    pub fn prepare_single_thread(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    pub fn prepare_single_thread(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -449,8 +453,6 @@ impl TileRenderer {
             occlusion: std::mem::replace(&mut self.occlusion_scratch, OcclusionBuffer::disabled()),
         };
 
-        let mut batches = self.batches.take();
-
         for pass in passes {
             if pass.kind() != PassKind::Render {
                 continue;
@@ -468,18 +470,15 @@ impl TileRenderer {
             }
 
             let id = self.renderer_id;
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            let batches = batch_ids.iter().filter(|batch| batch.renderer == id);
             if self.back_to_front {
-                for batch_id in pass
-                    .batches()
-                    .iter()
-                    .rev()
-                    .filter(|batch| batch.renderer == id)
-                {
-                    self.prepare_batch(*batch_id, transforms, &mut tiles, shaders, &mut batches);
+                for batch_id in batches.rev() {
+                    self.prepare_batch(*batch_id, transforms, &mut tiles, shaders, batch_store);
                 }
             } else {
-                for batch_id in pass.batches().iter().filter(|batch| batch.renderer == id) {
-                    self.prepare_batch(*batch_id, transforms, &mut tiles, shaders, &mut batches);
+                for batch_id in batches {
+                    self.prepare_batch(*batch_id, transforms, &mut tiles, shaders, batch_store);
                 }
             }
 
@@ -503,11 +502,9 @@ impl TileRenderer {
 
         self.edge_transfer_ops = vec![edge_store.finish()];
         self.path_transfer_ops = vec![path_store.finish()];
-
-        self.batches = batches;
     }
 
-    pub fn prepare_parallel(&mut self, prep_ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    pub fn prepare_parallel(&mut self, prep_ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         struct WorkerData {
             tiler: Tiler,
             edges: GpuBuffer,
@@ -538,9 +535,8 @@ impl TileRenderer {
 
             unsafe {
                 self.batches.par_iter_mut(
-                    &mut prep_ctx.workers.with_data(&mut worker_data),
                     pass,
-                    self.renderer_id,
+                    &mut prep_ctx.workers.with_data(&mut worker_data),
                     &|ctx, _batch, commands, surface, info| {
                         let added_opaque_tiles: AtomicU32 = AtomicU32::new(0);
                         let added_mask_tiles: AtomicU32 = AtomicU32::new(0);
@@ -634,9 +630,9 @@ impl TileRenderer {
         transforms: &Transforms,
         tiles: &mut TilerOutput,
         shaders: &mut PrepareRenderPipelines,
-        batches: &mut BatchList<Fill, BatchInfo>,
+        batches: &mut BatchStore,
     ) {
-        let (commands, surface, info) = &mut batches.get_mut(batch_id.index);
+        let (commands, surface, info) = self.batches.get_mut(batches, batch_id.index);
 
         let opaque_tiles_start = tiles.opaque_tiles.pushed_items::<EncodedTileInstance>();
         let mask_tiles_start = tiles.mask_tiles.len() as u32;
@@ -730,9 +726,9 @@ impl TileRenderer {
         }
     }
 
-    fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         if self.compute.is_some() {
-            if !self.batches.is_empty() {
+            if passes.iter().any(|pass| !self.batches.is_empty(pass.batch_store())) {
                 self.prepare_compute(ctx, passes);
             }
         } else if self.parallel {
@@ -820,7 +816,7 @@ const CMD_FLAGS_MASKED: u8 = 2;
 impl core::Renderer for TileRenderer {
     fn name(&self) -> &'static str { "tiles" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         let profile_level = cpu_profile::level();
         let start = (profile_level > 0).then(|| (std::time::Instant::now(), cpu_profile::ticks()));
         self.tiler.profile_steps = profile_level > 1;
@@ -906,8 +902,9 @@ impl core::Renderer for TileRenderer {
 
         let mut helper = DrawHelper::new();
 
+        let store = ctx.batch_store.expect("tiling: missing batch store");
         for cmd in commands {
-            let (_, _, batch) = self.batches.get(cmd.index);
+            let (_, _, batch) = self.batches.get(store, cmd.index);
             helper.resolve_and_bind(2, batch.pattern.bindings, ctx.bindings, render_pass);
 
             if let (Some(compute), Some(compute_batch)) = (compute, batch.compute_batch) {

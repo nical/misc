@@ -1,6 +1,6 @@
 use wgpu_profiler::GpuProfiler;
 
-use crate::batching::{BatchId, Batcher, ScissorRect};
+use crate::batching::{BatchId, BatchStore, Batcher, ScissorRect};
 use crate::render_task::{RenderTaskAdress, RenderTask};
 use crate::resources::GpuResources;
 use crate::shading::{DepthMode, RenderPipelines, StencilMode, SurfaceDrawConfig, SurfaceKind};
@@ -167,6 +167,7 @@ impl RenderPassConfig {
 pub struct RenderPassContext<'l> {
     pub z_indices: &'l mut ZIndices,
     pub batcher: &'l mut Batcher,
+    pub batch_store: &'l mut BatchStore,
     pub config: RenderPassConfig,
     pub render_task: RenderTaskAdress,
 }
@@ -178,6 +179,7 @@ pub struct RenderPassBuilder {
     pub(crate) size: SurfaceIntSize,
     render_task: RenderTaskAdress,
     pub batcher: Batcher,
+    batch_store: BatchStore,
 }
 
 impl RenderPassBuilder {
@@ -187,6 +189,7 @@ impl RenderPassBuilder {
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),
             batcher: Batcher::new(),
+            batch_store: BatchStore::new(),
             render_task: RenderTaskAdress::NONE,
         }
     }
@@ -195,6 +198,7 @@ impl RenderPassBuilder {
         RenderPassContext {
             z_indices: &mut self.z_indices,
             batcher: &mut self.batcher,
+            batch_store: &mut self.batch_store,
             config: self.config,
             render_task: self.render_task,
         }
@@ -206,6 +210,7 @@ impl RenderPassBuilder {
         self.size = render_task.bounds.size().to_i32();
         self.render_task = render_task.gpu_address;
         self.batcher.begin(&render_task);
+        self.batch_store.clear();
     }
 
     // TODO: This isn't a very good API.
@@ -220,6 +225,7 @@ impl RenderPassBuilder {
 
         BuiltRenderPass {
             batches,
+            batch_store: std::mem::take(&mut self.batch_store),
             config: self.config,
             size: self.size,
             io: RenderPassIo::default(),
@@ -269,6 +275,7 @@ pub enum PassKind {
 
 pub struct BuiltRenderPass {
     pub(crate) batches: Vec<BatchId>,
+    pub(crate) batch_store: BatchStore,
     pub(crate) config: RenderPassConfig,
     pub(crate) size: SurfaceIntSize,
     pub(crate) io: RenderPassIo,
@@ -279,6 +286,7 @@ impl BuiltRenderPass {
     pub fn empty() -> Self {
         BuiltRenderPass {
             batches: Vec::new(),
+            batch_store: BatchStore::new(),
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),
             io: RenderPassIo::default(),
@@ -288,6 +296,22 @@ impl BuiltRenderPass {
 
     pub fn batches(&self) -> &[BatchId] {
         &self.batches
+    }
+
+    pub fn batch_store(&self) -> &BatchStore {
+        &self.batch_store
+    }
+
+    pub fn batch_store_mut(&mut self) -> &mut BatchStore {
+        &mut self.batch_store
+    }
+
+    /// Split the pass into its batch ids and batch data.
+    ///
+    /// This allows iterating the ids of a renderer while mutating its batch
+    /// list without copying the ids or indexing the pass in the loop.
+    pub fn batches_and_store_mut(&mut self) -> (&[BatchId], &mut BatchStore) {
+        (&self.batches, &mut self.batch_store)
     }
 
     pub fn config(&self) -> RenderPassConfig {
@@ -323,7 +347,15 @@ impl BuiltRenderPass {
 
         commands.end_render_pass();
 
-        commands.render_pass(ctx, renderers, self.kind, self.size, &self.io, &self.config());
+        commands.render_pass(
+            ctx,
+            renderers,
+            Some(&self.batch_store),
+            self.kind,
+            self.size,
+            &self.io,
+            &self.config(),
+        );
     }
 
     pub fn set_label(&mut self, label: &'static str) {
@@ -367,6 +399,7 @@ pub(crate) fn encode_compute_commands(
     commands.render_pass(
         ctx,
         renderers,
+        None,
         PassKind::Compute,
         SurfaceIntSize::zero(),
         &io,
@@ -537,6 +570,7 @@ impl RenderCommands {
         &self,
         ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
+        batch_store: Option<&BatchStore>,
         kind: PassKind,
         size: SurfaceIntSize,
         io: &RenderPassIo,
@@ -545,10 +579,10 @@ impl RenderCommands {
         for sub_pass in &self.sub_passes {
             match kind {
                 PassKind::Render => {
-                    self.render_sub_pass(ctx, renderers, sub_pass, size, io, config);
+                    self.render_sub_pass(ctx, renderers, batch_store, sub_pass, size, io, config);
                 }
                 PassKind::Compute => {
-                    self.compute_sub_pass(ctx, renderers, sub_pass, io);
+                    self.compute_sub_pass(ctx, renderers, batch_store, sub_pass, io);
                 }
             }
         }
@@ -566,6 +600,7 @@ impl RenderCommands {
         &self,
         ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
+        batch_store: Option<&BatchStore>,
         sub_pass: &SubPass,
         size: SurfaceIntSize,
         io: &RenderPassIo,
@@ -692,6 +727,7 @@ impl RenderCommands {
                     commands,
                     renderer_idx,
                     renderers,
+                    batch_store,
                     ctx.device,
                     ctx.render_pipelines,
                     ctx.resources,
@@ -719,6 +755,7 @@ impl RenderCommands {
                 commands,
                 renderer_idx,
                 renderers,
+                batch_store,
                 ctx.device,
                 ctx.render_pipelines,
                 ctx.resources,
@@ -742,6 +779,7 @@ impl RenderCommands {
                     commands,
                     renderer_idx,
                     renderers,
+                    batch_store,
                     ctx.device,
                     ctx.render_pipelines,
                     ctx.resources,
@@ -769,6 +807,7 @@ impl RenderCommands {
                 commands,
                 renderer_idx,
                 renderers,
+                batch_store,
                 ctx.device,
                 ctx.render_pipelines,
                 ctx.resources,
@@ -787,6 +826,7 @@ impl RenderCommands {
         &self,
         ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
+        batch_store: Option<&BatchStore>,
         sub_pass: &SubPass,
         io: &RenderPassIo,
     ) {
@@ -816,6 +856,7 @@ impl RenderCommands {
                     commands,
                     renderer_idx,
                     renderers,
+                    batch_store,
                     ctx.device,
                     ctx.render_pipelines,
                     ctx.resources,
@@ -838,6 +879,7 @@ impl RenderCommands {
                 commands,
                 renderer_idx,
                 renderers,
+                batch_store,
                 ctx.device,
                 ctx.render_pipelines,
                 ctx.resources,
@@ -860,6 +902,7 @@ impl RenderCommands {
                     commands,
                     renderer_idx,
                     renderers,
+                    batch_store,
                     ctx.device,
                     ctx.render_pipelines,
                     ctx.resources,
@@ -881,6 +924,7 @@ impl RenderCommands {
                 commands,
                 renderer_idx,
                 renderers,
+                batch_store,
                 ctx.device,
                 ctx.render_pipelines,
                 ctx.resources,
@@ -899,6 +943,7 @@ impl RenderCommands {
         commands: &[RenderCommandId],
         renderer_idx: usize,
         renderers: &[&mut dyn Renderer],
+        batch_store: Option<&'resources BatchStore>,
         device: &'resources wgpu::Device,
         render_pipelines: &'resources RenderPipelines,
         resources: &'resources crate::resources::GpuResources,
@@ -919,6 +964,7 @@ impl RenderCommands {
                 render_pipelines,
                 bindings,
                 resources,
+                batch_store,
                 stats,
                 gpu_profiler,
             },
@@ -935,6 +981,7 @@ impl RenderCommands {
         commands: &[RenderCommandId],
         renderer_idx: usize,
         renderers: &[&mut dyn Renderer],
+        batch_store: Option<&'resources BatchStore>,
         device: &'resources wgpu::Device,
         render_pipelines: &'resources RenderPipelines,
         resources: &'resources crate::resources::GpuResources,
@@ -953,6 +1000,7 @@ impl RenderCommands {
                 render_pipelines,
                 bindings,
                 resources,
+                batch_store,
                 stats,
                 gpu_profiler,
             },

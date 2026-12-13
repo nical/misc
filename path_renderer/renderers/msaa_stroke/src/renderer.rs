@@ -4,7 +4,7 @@ use core::{
     }, pattern::BuiltPattern, render_pass::{BuiltRenderPass, RenderCommandId}, render_task::RenderTaskAdress, shape::FilledPath, transform::Transform, units::LocalRect, wgpu
 };
 use core::transform::{TransformId, Transforms};
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex};
 use core::shading::{Shaders, GeometryId, BindGroupLayoutId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::{DrawHelper, usize_range};
@@ -92,7 +92,7 @@ pub struct MsaaStrokeRenderer {
     path_data: Vec<PathData>,
     pub tolerance: f32,
 
-    batches: BatchList<Stroke, BatchInfo>,
+    batches: BatchHandle<Stroke, BatchInfo>,
     draws: Vec<Draw>,
     instances: Option<StreamId>,
     geometry: GeometryId,
@@ -115,7 +115,7 @@ impl MsaaStrokeRenderer {
             tolerance: 0.25,
 
             draws: Vec::new(),
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             instances: None,
             geometry,
 
@@ -131,14 +131,13 @@ impl MsaaStrokeRenderer {
 
     pub fn begin_frame(&mut self) {
         self.draws.clear();
-        self.batches.clear();
         self.path_data.clear();
         self.instances = None;
         self.paths.begin_frame();
     }
 
     pub fn stroke_path<P: Into<FilledPath>>(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: P,
@@ -156,7 +155,7 @@ impl MsaaStrokeRenderer {
 //        self.stroke_shape(ctx, Shape::Circle(circle), pattern);
 //    }
 
-    fn stroke_shape(&mut self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
+    fn stroke_shape(&self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
         let transform_id = transform.id();
         let z_index = ctx.z_indices.push();
 
@@ -189,8 +188,8 @@ impl MsaaStrokeRenderer {
         );
     }
 
-    pub fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    pub fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -202,15 +201,11 @@ impl MsaaStrokeRenderer {
         self.instances = Some(instance_stream);
 
         let id = self.renderer_id;
-        let mut batches = self.batches.take();
 
         for pass in passes {
-            for batch_id in pass
-                .batches()
-                .iter()
-                .filter(|batch| batch.renderer == id)
-            {
-                let (commands, surface, info) = &mut batches.get_mut(batch_id.index);
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+                let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draw_start = self.draws.len() as u32;
                 let mut key = commands
@@ -265,8 +260,6 @@ impl MsaaStrokeRenderer {
                 info.draws = draws;
             }
         }
-
-        self.batches = batches;
     }
 
     fn prepare_stroke(&mut self, shape: &Stroke, transforms: &Transforms, max_segments_per_instance: &mut u32, instances: &mut GpuStreamWriter) {
@@ -335,7 +328,7 @@ impl MsaaStrokeRenderer {
 impl core::Renderer for MsaaStrokeRenderer {
     fn name(&self) -> &'static str { "msaa-stroke" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         self.prepare_impl(ctx, passes);
     }
 
@@ -364,8 +357,9 @@ impl core::Renderer for MsaaStrokeRenderer {
         render_pass.set_vertex_buffer(0, instance_buf);
 
         let mut helper = DrawHelper::new();
+        let store = ctx.batch_store.expect("msaa-stroke: missing batch store");
         for batch_id in commands {
-            let (_, _, batch_info) = self.batches.get(batch_id.index);
+            let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             for draw in &self.draws[usize_range(batch_info.draws.clone())] {
                 let pipeline = ctx.render_pipelines.get(draw.pipeline_idx).unwrap();
 

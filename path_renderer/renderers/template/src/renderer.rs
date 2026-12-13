@@ -9,7 +9,7 @@ use core::units::LocalRect;
 use core::render_pass::{
     BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId, ZIndex
 };
-use core::batching::{BatchFlags, BatchId, BatchList};
+use core::batching::{BatchFlags, BatchHandle, BatchId};
 use core::shading::{PrepareRenderPipelines, RenderPipelineIndex};
 use core::{wgpu, BindingsId, PrepareContext, UploadContext};
 use core::utils::{DrawHelper, usize_range};
@@ -49,7 +49,7 @@ struct Draw {
 pub struct TemplateRenderer {
     renderer_id: RendererId,
 
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
     draws: Vec<Draw>,
 }
 
@@ -61,7 +61,7 @@ impl TemplateRenderer {
             renderer_id,
 
             draws: Vec::new(),
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
         }
     }
 
@@ -71,11 +71,10 @@ impl TemplateRenderer {
 
     pub fn begin_frame(&mut self) {
         self.draws.clear();
-        self.batches.clear();
     }
 
     pub fn fill_path<P: Into<FilledPath>>(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: P,
@@ -84,7 +83,7 @@ impl TemplateRenderer {
         self.fill_shape(ctx, transform, Shape::Path(path.into()), pattern);
     }
 
-    fn fill_shape(&mut self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
+    fn fill_shape(&self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
         let transform_id = transform.id();
         let z_index = ctx.z_indices.push();
 
@@ -128,20 +127,16 @@ impl TemplateRenderer {
 impl core::Renderer for TemplateRenderer {
     fn name(&self) -> &'static str { "TODO" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
         let id = self.renderer_id;
-        let mut batches = self.batches.take();
         for pass in passes {
-            for batch_id in pass
-                .batches()
-                .iter()
-                .filter(|batch| batch.renderer == id)
-            {
-                let (commands, surface, info) = &mut batches.get_mut(batch_id.index);
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+                let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draw_start = self.draws.len() as u32;
                 let key = commands
@@ -166,7 +161,6 @@ impl core::Renderer for TemplateRenderer {
             }
         }
 
-        self.batches = batches;
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
@@ -178,8 +172,9 @@ impl core::Renderer for TemplateRenderer {
     ) {
         let mut helper = DrawHelper::new();
 
+        let store = ctx.batch_store.expect("template: missing batch store");
         for batch_id in commands {
-            let (_, _, batch_info) = self.batches.get(batch_id.index);
+            let (_, _, batch_info) = self.batches.get(store, batch_id.index);
 
             for draw in &self.draws[usize_range(batch_info.draws.clone())] {
                 let pipeline = ctx.render_pipelines.get(draw.pipeline_idx).unwrap();

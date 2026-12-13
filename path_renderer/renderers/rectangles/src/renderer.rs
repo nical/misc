@@ -8,7 +8,7 @@ use core::{
     PrepareContext
 };
 use core::shading::{RenderPipelineIndex, RenderPipelineKey};
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId};
 use core::gpu::{GpuBufferWriter, StreamId};
 use core::utils::DrawHelper;
@@ -31,7 +31,7 @@ pub struct Batch {
 }
 
 pub struct RectangleRenderer {
-    batches: BatchList<Instance, Batch>,
+    batches: BatchHandle<Instance, Batch>,
     pipelines: crate::resources::Geometries,
     instances: Option<StreamId>,
 }
@@ -42,14 +42,13 @@ impl RectangleRenderer {
         pipelines: Geometries,
     ) -> Self {
         RectangleRenderer {
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             pipelines,
             instances: None,
         }
     }
 
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.instances = None;
     }
 
@@ -62,7 +61,7 @@ impl RectangleRenderer {
     }
 
     pub fn fill_transformed_rect(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         local_rect: &LocalRect,
@@ -87,7 +86,7 @@ impl RectangleRenderer {
     }
 
     pub fn fill_rect(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         local_rect: &SurfaceRect,
         aa: Sides,
@@ -104,7 +103,7 @@ impl RectangleRenderer {
     }
 
     fn fill_rect_impl(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         local_rect: &LocalRect,
         aabb: &SurfaceRect,
@@ -196,8 +195,8 @@ impl RectangleRenderer {
 impl core::Renderer for RectangleRenderer {
     fn name(&self) -> &'static str { "rectangles" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, _passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -207,7 +206,8 @@ impl core::Renderer for RectangleRenderer {
         let mut instances = worker_data.instances.write(stream, 0);
         self.instances = Some(stream);
 
-        for (items, surface, batch) in self.batches.iter_mut() {
+        for pass in passes {
+            for (items, surface, batch) in self.batches.iter_mut(pass.batch_store_mut()) {
             if batch.opaque && surface.depth {
                 items.reverse();
             }
@@ -225,6 +225,7 @@ impl core::Renderer for RectangleRenderer {
                 surface.draw_config(true, None),
             ));
             batch.pipeline_idx = Some(idx);
+            }
         }
     }
 
@@ -247,8 +248,9 @@ impl core::Renderer for RectangleRenderer {
 
         render_pass.set_vertex_buffer(0, instance_buffer);
 
+        let store = ctx.batch_store.expect("rectangles: missing batch store");
         for batch_id in commands {
-            let (_, _, batch) = self.batches.get(batch_id.index);
+            let (_, _, batch) = self.batches.get(store, batch_id.index);
             let pipeline = ctx
                 .render_pipelines
                 .get(batch.pipeline_idx.unwrap())

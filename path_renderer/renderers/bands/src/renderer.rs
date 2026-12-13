@@ -1,5 +1,5 @@
 use crate::resources::Instance;
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::geom::{CubicBezierSegment, QuadraticBezierSegment};
 use core::gpu::{GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, TransferOps, UploadStats};
 use core::path::{FillRule, PathEvent};
@@ -214,7 +214,7 @@ pub struct BandsRenderer {
     #[allow(unused)]
     renderer_id: RendererId,
     geometry: GeometryId,
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
     instances: Option<StreamId>,
 
     builder: BandsBuilder,
@@ -243,7 +243,7 @@ impl BandsRenderer {
         BandsRenderer {
             renderer_id,
             geometry,
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             instances: None,
             builder: BandsBuilder::new(),
             curve_store,
@@ -258,7 +258,6 @@ impl BandsRenderer {
     }
 
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.instances = None;
         self.curve_transfer_ops.clear();
         self.index_transfer_ops.clear();
@@ -270,7 +269,7 @@ impl BandsRenderer {
     }
 
     pub fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: &FilledPath,
@@ -409,8 +408,8 @@ impl BandsRenderer {
 impl core::Renderer for BandsRenderer {
     fn name(&self) -> &'static str { "bands" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, _passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -426,36 +425,37 @@ impl core::Renderer for BandsRenderer {
         let mut index_writer = index_store.write_items::<u16>();
 
         let mut task_rect = None;
-        for (fills, surface, batch) in self.batches.iter_mut() {
-            let start = instances.pushed_items::<Instance>();
+        for pass in passes {
+            for (fills, surface, batch) in self.batches.iter_mut(pass.batch_store_mut()) {
+                let start = instances.pushed_items::<Instance>();
 
-            for fill in fills.iter() {
-                if Some(fill.task.target_rect) != task_rect {
-                    self.builder.begin_target(fill.task.target_rect);
-                    task_rect = Some(fill.task.target_rect);
+                for fill in fills.iter() {
+                    if Some(fill.task.target_rect) != task_rect {
+                        self.builder.begin_target(fill.task.target_rect);
+                        task_rect = Some(fill.task.target_rect);
+                    }
+
+                    Self::prepare_fill(
+                        &mut self.builder,
+                        &mut curve_writer,
+                        &mut index_writer,
+                        &mut instances,
+                        fill,
+                        ctx.transforms,
+                    );
                 }
 
-                Self::prepare_fill(
-                    &mut self.builder,
-                    &mut curve_writer,
-                    &mut index_writer,
-                    &mut instances,
-                    fill,
-                    ctx.transforms,
-                );
+                let end = instances.pushed_items::<Instance>();
+                batch.instances = start..end;
+
+                let idx = shaders.prepare(RenderPipelineKey::new(
+                    self.geometry,
+                    batch.pattern.shader,
+                    batch.pattern.blend_mode.with_alpha(true),
+                    surface.draw_config(true, None),
+                ));
+                batch.pipeline_idx = Some(idx);
             }
-
-            let end = instances.pushed_items::<Instance>();
-            batch.instances = start..end;
-            //println!("bands instances {:?}", batch.instances);
-
-            let idx = shaders.prepare(RenderPipelineKey::new(
-                self.geometry,
-                batch.pattern.shader,
-                batch.pattern.blend_mode.with_alpha(true),
-                surface.draw_config(true, None),
-            ));
-            batch.pipeline_idx = Some(idx);
         }
 
         let has_curve_data = curve_writer.pushed_bytes() > 0;
@@ -489,8 +489,9 @@ impl core::Renderer for BandsRenderer {
         render_pass.set_vertex_buffer(0, instance_buffer);
         render_pass.set_bind_group(1, &self.bind_group, &[]);
 
+        let store = ctx.batch_store.expect("bands: missing batch store");
         for batch_id in commands {
-            let (_, _, batch) = self.batches.get(batch_id.index);
+            let (_, _, batch) = self.batches.get(store, batch_id.index);
             let pipeline = ctx.render_pipelines.get(batch.pipeline_idx.unwrap()).unwrap();
 
             helper.resolve_and_bind(2, batch.pattern.bindings, ctx.bindings, render_pass);

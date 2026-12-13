@@ -20,9 +20,9 @@ The code is organized this way to make adding rendering algorthms easy. This mea
 
 ## Batching
 
-The batching phase is when a renderer is used to push commands into the context. Renderers hold one or more `BatchList` and push commands into it.
+The batching phase is when a renderer is used to push commands into the context. Renderers hold one or more `BatchHandle`s and push commands into the batch list of the current render pass. The lists themselves live in a `BatchStore` owned by the pass builder, so parallel pass builders never share mutable batch data.
 
-See `BatchList` and how it interacts with `Batcher` in [batch.rs](../core/src/batch.rs).
+See `BatchHandle`, `BatchStore` and how they interact with `Batcher` in [batching.rs](../core/src/batching.rs).
 
 A rendering entry point typically looks like this:
 
@@ -38,7 +38,7 @@ pub fn fill_shape(
     let transform = transforms.current_id();
     let z_index = ctx.z_indices.push();
 
-    // batches: BatchList<MyCustomItem, MyCustomPerBatchData>
+    // batches: BatchHandle<MyCustomItem, MyCustomPerBatchData>
     self.batches.add(
         ctx,
         &pattern.batch_key(),
@@ -72,15 +72,18 @@ The `prepare` method is called after all drawing commands have been recorded in 
 
 ```rust
 impl Renderer for MyRenderer {
-    fn prepare(&mut self, ctx: &mut PrepareContext) {
-        for batch_id in ctx.pass
-            .batches()
-            .iter()
-            .filter(|batch| batch.renderer == self.renderer_id)
-        {
-            let (commands, surface, info) = self.batches.get_mut(batch_id.index);
-            for cmd in &commands {
-                // ...
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        for pass in passes {
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            for batch_id in batch_ids
+                .iter()
+                .filter(|batch| batch.renderer == self.renderer_id)
+            {
+                let (commands, surface, info) =
+                    self.batches.get_mut(batch_store, batch_id.index);
+                for cmd in &commands {
+                    // ...
+                }
             }
         }
     }
@@ -103,8 +106,9 @@ impl Renderer for MyRenderer {
         ctx: core::RenderContext<'resources, 'tmp>,
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
+        let store = ctx.batch_store.expect("missing batch store");
         for batch_id in batches {
-            let (_, _, batch) = self.batches.get(batch_id.index);
+            let (_, _, batch) = self.batches.get(store, batch_id.index);
             // ...
             render_pass.set_pipeline(self.pipeline);
             render_pass.draw_indexed(indices, 0, 0..1);

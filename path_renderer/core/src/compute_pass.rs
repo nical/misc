@@ -1,31 +1,37 @@
 use crate::units::*;
 use crate::render_pass::{BuiltRenderPass, RenderPassConfig, RenderPassIo, PassKind};
-use crate::batching::ComputeBatcher;
+use crate::batching::{BatchStore, ComputeBatcher};
 
 
 
 pub struct ComputePassContext<'l> {
     pub batcher: &'l mut ComputeBatcher,
+    pub batch_store: &'l mut BatchStore,
 }
 
 pub struct ComputePassBuilder {
-    batcher: ComputeBatcher
+    batcher: ComputeBatcher,
+    batch_store: BatchStore,
 }
 
 impl ComputePassBuilder {
     pub fn new() -> Self {
         ComputePassBuilder {
             batcher: ComputeBatcher::new(),
+            batch_store: BatchStore::new(),
         }
     }
 
     pub fn ctx(&mut self) -> ComputePassContext {
         ComputePassContext {
             batcher: &mut self.batcher,
+            batch_store: &mut self.batch_store,
         }
     }
 
-    pub fn begin(&mut self) {}
+    pub fn begin(&mut self) {
+        self.batch_store.clear();
+    }
 
     pub fn end(&mut self) -> BuiltRenderPass {
         let mut batches = Vec::new();
@@ -33,6 +39,7 @@ impl ComputePassBuilder {
 
         BuiltRenderPass {
             batches,
+            batch_store: std::mem::take(&mut self.batch_store),
             config: RenderPassConfig::compute(),
             size: SurfaceIntSize::zero(),
             io: RenderPassIo::default(),

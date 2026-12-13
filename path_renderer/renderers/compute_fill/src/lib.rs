@@ -5,7 +5,7 @@
 //! `ComputePassContext` and the target is a `BindingsId` resolved at
 //! encoding time.
 
-use core::batching::BatchList;
+use core::batching::BatchHandle;
 use core::bytemuck;
 use core::compute_pass::ComputePassContext;
 use core::render_pass::{BuiltRenderPass, RenderCommandId, RendererId};
@@ -113,7 +113,7 @@ impl ComputeFill {
 
     pub fn new_renderer(&self, id: RendererId) -> ComputeFillRenderer {
         ComputeFillRenderer {
-            batches: BatchList::new(id),
+            batches: BatchHandle::new(id),
             targets: Vec::new(),
             fill_data: Vec::new(),
             uniforms: None,
@@ -127,7 +127,7 @@ impl ComputeFill {
 }
 
 pub struct ComputeFillRenderer {
-    batches: BatchList<Fill, Batch>,
+    batches: BatchHandle<Fill, Batch>,
     /// Targets used this frame. The batch key is the index in this list.
     targets: Vec<BindingsId>,
     /// Uniform data for all fills, with `uniform_stride` bytes per fill.
@@ -142,7 +142,6 @@ pub struct ComputeFillRenderer {
 
 impl ComputeFillRenderer {
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.targets.clear();
     }
 
@@ -180,11 +179,12 @@ impl Renderer for ComputeFillRenderer {
         "compute_fill"
     }
 
-    fn prepare(&mut self, _ctx: &mut PrepareContext, _passes: &[BuiltRenderPass]) {
+    fn prepare(&mut self, _ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         self.fill_data.clear();
         let stride = self.uniform_stride as usize;
         let mut fill_idx = 0;
-        for (fills, _, batch) in self.batches.iter_mut() {
+        for pass in passes {
+            for (fills, _, batch) in self.batches.iter_mut(pass.batch_store_mut()) {
             batch.first_fill = fill_idx;
             for fill in fills.iter() {
                 let c = fill.color.to_f32();
@@ -203,6 +203,7 @@ impl Renderer for ComputeFillRenderer {
                 self.fill_data[start..start + GPU_FILL_SIZE]
                     .copy_from_slice(bytemuck::cast_slice(&gpu_fill));
                 fill_idx += 1;
+            }
             }
         }
     }
@@ -252,8 +253,9 @@ impl Renderer for ComputeFillRenderer {
         let fill_bind_group = self.fill_bind_group.as_ref().unwrap();
         pass.set_pipeline(&self.pipeline);
 
+        let store = ctx.batch_store.expect("compute_fill: missing batch store");
         for cmd in commands {
-            let (fills, _, batch) = self.batches.get(cmd.index);
+            let (fills, _, batch) = self.batches.get(store, cmd.index);
 
             // The target is only known as a BindingsId until encoding time, so
             // the storage view and its bind group are created here.

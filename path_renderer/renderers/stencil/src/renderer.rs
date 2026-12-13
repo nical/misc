@@ -16,7 +16,7 @@ use core::{
 };
 use core::units::{point, LocalRect, LocalToSurfaceTransform, Point, SurfaceRect};
 use core::shading::{BlendMode, ShaderPatternId, GeometryId, RenderPipelineIndex, RenderPipelineKey};
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::shape::{Circle, FilledPath};
 use core::render_pass::{RenderPassContext, RendererId, ZIndex};
 use core::render_task::RenderTask;
@@ -154,7 +154,7 @@ pub struct StencilAndCoverRenderer {
     cover_indices: Option<StreamId>,
     draws: Vec<Draw>,
     parallel_draws: Vec<Vec<Draw>>,
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
     cover_geometry: GeometryId,
     pub stats: Stats,
     pub tolerance: f32,
@@ -179,7 +179,7 @@ impl StencilAndCoverRenderer {
             cover_indices: None,
             draws: Vec::new(),
             parallel_draws: Vec::new(),
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             cover_geometry: shared.cover_geometry,
             stats: Stats {
                 stencil_batches: 0,
@@ -200,7 +200,6 @@ impl StencilAndCoverRenderer {
     pub fn begin_frame(&mut self) {
         self.commands.clear();
         self.draws.clear();
-        self.batches.clear();
         self.stencil_vertices = None;
         self.stencil_indices = None;
         self.cover_indices = None;
@@ -208,7 +207,7 @@ impl StencilAndCoverRenderer {
     }
 
     pub fn fill_path<P: Into<FilledPath>>(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: P,
@@ -217,15 +216,15 @@ impl StencilAndCoverRenderer {
         self.fill_shape(ctx, transform, Shape::Path(path.into()), pattern);
     }
 
-    pub fn fill_rect(&mut self, ctx: &mut RenderPassContext, transform: &Transform, rect: &LocalRect, pattern: BuiltPattern) {
+    pub fn fill_rect(&self, ctx: &mut RenderPassContext, transform: &Transform, rect: &LocalRect, pattern: BuiltPattern) {
         self.fill_shape(ctx, transform, Shape::Rect(*rect), pattern);
     }
 
-    pub fn fill_circle(&mut self, ctx: &mut RenderPassContext, transform: &Transform, circle: Circle, pattern: BuiltPattern) {
+    pub fn fill_circle(&self, ctx: &mut RenderPassContext, transform: &Transform, circle: Circle, pattern: BuiltPattern) {
         self.fill_shape(ctx, transform, Shape::Circle(circle), pattern);
     }
 
-    fn fill_shape(&mut self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
+    fn fill_shape(&self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
         debug_assert!(self.supports_surface(ctx.config));
 
         let aabb = transform
@@ -278,8 +277,8 @@ impl StencilAndCoverRenderer {
         );
     }
 
-    pub fn prepare_single_thread(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    pub fn prepare_single_thread(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -306,12 +305,9 @@ impl StencilAndCoverRenderer {
 
         for pass in passes {
             let id = self.renderer_id;
-            for batch_id in pass
-                .batches()
-                .iter()
-                .filter(|batch| batch.renderer == id)
-            {
-                let (commands, surface, batch_info) = self.batches.get_mut(batch_id.index);
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+                let (commands, surface, batch_info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draws_start = self.draws.len();
 
@@ -360,8 +356,8 @@ impl StencilAndCoverRenderer {
         self.stats.vertices = self.stats.vertices.max(stencil.vertices.pushed_items());
     }
 
-    pub fn prepare_parallel(&mut self, prep_ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    pub fn prepare_parallel(&mut self, prep_ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -386,9 +382,8 @@ impl StencilAndCoverRenderer {
         for pass in passes {
             unsafe {
                 self.batches.par_iter_mut(
-                    &mut prep_ctx.workers.with_data(&mut worker_data),
                     pass,
-                    self.renderer_id,
+                    &mut prep_ctx.workers.with_data(&mut worker_data),
                     &|workers, _batch, commands, surface, batch_info| {
                         let transforms = &prep_ctx.transforms;
                         let num_stencil_indices;
@@ -755,9 +750,13 @@ fn generate_cover_geometry(
 impl core::Renderer for StencilAndCoverRenderer {
     fn name(&self) -> &'static str { "stencil-and-cover" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         // TODO: measure and adjust the batch count threshold.
-        if self.parallel && self.batches.batch_count() > 16 {
+        let batch_count: usize = passes
+            .iter()
+            .map(|pass| self.batches.batch_count(pass.batch_store()))
+            .sum();
+        if self.parallel && batch_count > 16 {
             self.prepare_parallel(ctx, passes);
         } else {
             self.prepare_single_thread(ctx, passes);
@@ -784,8 +783,9 @@ impl core::Renderer for StencilAndCoverRenderer {
             ctx.resources.common.vertices.as_buffer().unwrap().slice(..)
         );
 
+        let store = ctx.batch_store.expect("stencil: missing batch store");
         for batch_id in commands {
-            let (_, _, batch) = self.batches.get(batch_id.index);
+            let (_, _, batch) = self.batches.get(store, batch_id.index);
 
             let draws = if let Some(worker_idx) = batch.worker_index {
                 self.parallel_draws[worker_idx as usize].as_slice()

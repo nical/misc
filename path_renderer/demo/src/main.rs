@@ -122,15 +122,15 @@ impl Renderers {
         }
     }
 
-    fn fill(&mut self, idx: usize) -> &mut dyn FillPath {
+    fn fill(&self, idx: usize) -> &dyn FillPath {
         [
-            &mut self.tiling as &mut dyn FillPath,
-            &mut self.stencil as &mut dyn FillPath,
-            &mut self.meshes as &mut dyn FillPath,
-            &mut self.wpf as &mut dyn FillPath,
-            &mut self.slug as &mut dyn FillPath,
-            &mut self.vger as &mut dyn FillPath,
-            &mut self.bands as &mut dyn FillPath,
+            &self.tiling as &dyn FillPath,
+            &self.stencil as &dyn FillPath,
+            &self.meshes as &dyn FillPath,
+            &self.wpf as &dyn FillPath,
+            &self.slug as &dyn FillPath,
+            &self.vger as &dyn FillPath,
+            &self.bands as &dyn FillPath,
         ][idx]
     }
 }
@@ -2137,7 +2137,7 @@ fn simple_cache() {
 
 pub trait FillPath {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2147,7 +2147,7 @@ pub trait FillPath {
 
 impl FillPath for TileRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2159,7 +2159,7 @@ impl FillPath for TileRenderer {
 
 impl FillPath for StencilAndCoverRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2171,7 +2171,7 @@ impl FillPath for StencilAndCoverRenderer {
 
 impl FillPath for MeshRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2183,7 +2183,7 @@ impl FillPath for MeshRenderer {
 
 impl FillPath for WpfMeshRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2195,7 +2195,7 @@ impl FillPath for WpfMeshRenderer {
 
 impl FillPath for SlugRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2207,7 +2207,7 @@ impl FillPath for SlugRenderer {
 
 impl FillPath for VgerRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,
@@ -2219,7 +2219,7 @@ impl FillPath for VgerRenderer {
 
 impl FillPath for BandsRenderer {
     fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: FilledPath,

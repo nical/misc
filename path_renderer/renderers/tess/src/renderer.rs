@@ -4,7 +4,7 @@ use core::{
 use core::transform::{TransformId, Transforms};
 use core::units::{point, LocalPoint, LocalRect};
 use core::gpu::{GpuBufferWriter, GpuStreamWriter, StreamId};
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex};
 use core::shading::{GeometryId, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::DrawHelper;
@@ -156,7 +156,7 @@ pub struct MeshRenderer {
     tessellator: FillTessellator,
     pub tolerance: f32,
 
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
     indices: Option<StreamId>,
     geometry: GeometryId,
 }
@@ -171,7 +171,7 @@ impl MeshRenderer {
             tessellator: FillTessellator::new(),
             tolerance: 0.25,
 
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             indices: None,
             geometry,
         }
@@ -182,12 +182,11 @@ impl MeshRenderer {
     }
 
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.indices = None;
     }
 
     pub fn fill_path<P: Into<FilledPath>>(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: P,
@@ -197,7 +196,7 @@ impl MeshRenderer {
     }
 
     pub fn stroke_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: Path,
@@ -207,16 +206,16 @@ impl MeshRenderer {
         self.fill_shape(ctx, transform, Shape::StrokePath(path, width), pattern);
     }
 
-    pub fn fill_rect(&mut self, ctx: &mut RenderPassContext, transform: &Transform, rect: LocalRect, pattern: BuiltPattern) {
+    pub fn fill_rect(&self, ctx: &mut RenderPassContext, transform: &Transform, rect: LocalRect, pattern: BuiltPattern) {
         self.fill_shape(ctx, transform, Shape::Rect(rect), pattern);
     }
 
-    pub fn fill_circle(&mut self, ctx: &mut RenderPassContext, transform: &Transform, circle: Circle, pattern: BuiltPattern) {
+    pub fn fill_circle(&self, ctx: &mut RenderPassContext, transform: &Transform, circle: Circle, pattern: BuiltPattern) {
         self.fill_shape(ctx, transform, Shape::Circle(circle), pattern);
     }
 
     pub fn fill_mesh(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         mesh: Arc<TessellatedMesh>,
@@ -225,7 +224,7 @@ impl MeshRenderer {
         self.fill_shape(ctx, transform, Shape::Mesh(mesh), pattern);
     }
 
-    fn fill_shape(&mut self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
+    fn fill_shape(&self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
         let transform_id = transform.id();
         let z_index = ctx.z_indices.push();
 
@@ -259,8 +258,8 @@ impl MeshRenderer {
         );
     }
 
-    pub fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    pub fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -277,15 +276,11 @@ impl MeshRenderer {
         self.indices = Some(idx_stream);
 
         let id = self.renderer_id;
-        let mut batches = self.batches.take();
 
         for pass in passes {
-            for batch_id in pass
-                .batches()
-                .iter()
-                .filter(|batch| batch.renderer == id)
-            {
-                let (commands, surface, info) = &mut batches.get_mut(batch_id.index);
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+                let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let geom_start = indices.pushed_bytes() / 4;
                 let opaque_pass = surface.depth && info.pattern.is_opaque;
@@ -316,8 +311,6 @@ impl MeshRenderer {
                 }
             }
         }
-
-        self.batches = batches;
     }
 
     fn prepare_fill(&mut self, fill: &Fill, transforms: &Transforms, vertices: &mut GpuBufferWriter, indices: &mut GpuStreamWriter, prim_buffer: &mut GpuBufferWriter) {
@@ -428,7 +421,7 @@ impl MeshRenderer {
 impl core::Renderer for MeshRenderer {
     fn name(&self) -> &'static str { "meshes" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         self.prepare_impl(ctx, passes);
     }
 
@@ -453,8 +446,9 @@ impl core::Renderer for MeshRenderer {
 
         let mut helper = DrawHelper::new();
 
+        let store = ctx.batch_store.expect("tess: missing batch store");
         for batch_id in commands {
-            let (_, _, batch_info) = self.batches.get(batch_id.index);
+            let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             if let Some(draw) = &batch_info.draw {
                 let pipeline = ctx.render_pipelines.get(draw.pipeline_idx).unwrap();
 

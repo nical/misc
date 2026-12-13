@@ -321,6 +321,7 @@ pub struct RenderContext<'a, 'b> {
     pub render_pipelines: &'a RenderPipelines,
     pub resources: &'a resources::GpuResources,
     pub bindings: &'a dyn BindingResolver,
+    pub batch_store: Option<&'a batching::BatchStore>,
     pub stats: &'b mut RendererStats,
     pub gpu_profiler: &'a wgpu_profiler::GpuProfiler,
 }
@@ -383,7 +384,7 @@ impl RendererStats {
 pub trait Renderer {
     fn name(&self) -> &'static str;
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]);
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]);
 
     fn upload(&mut self, _ctx: &mut UploadContext) -> UploadStats { UploadStats::default() }
 

@@ -1,6 +1,6 @@
 use crate::path_scanner::PathScanner;
 use crate::resources::Instance;
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::geom::{CubicBezierSegment, QuadraticBezierSegment};
 use core::gpu::{GpuBufferAddress, GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, TransferOps, UploadStats};
 use core::path::{FillRule, PathEvent};
@@ -40,7 +40,7 @@ pub struct VgerRenderer {
     #[allow(unused)]
     renderer_id: RendererId,
     geometry: GeometryId,
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
     instances: Option<StreamId>,
 
     scanner: PathScanner,
@@ -65,7 +65,7 @@ impl VgerRenderer {
         VgerRenderer {
             renderer_id,
             geometry,
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             instances: None,
             scanner: PathScanner::new(),
             band_curves: Vec::new(),
@@ -78,7 +78,6 @@ impl VgerRenderer {
     }
 
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.instances = None;
         self.curve_transfer_ops.clear();
     }
@@ -88,7 +87,7 @@ impl VgerRenderer {
     }
 
     pub fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: &FilledPath,
@@ -270,8 +269,8 @@ impl VgerRenderer {
 impl core::Renderer for VgerRenderer {
     fn name(&self) -> &'static str { "vger" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, _passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -284,30 +283,32 @@ impl core::Renderer for VgerRenderer {
         let mut curve_store = self.curve_store.begin_frame(ctx.staging_buffers.clone());
         let mut curve_writer = curve_store.write_items::<[f32; 2]>();
 
-        for (fills, surface, batch) in self.batches.iter_mut() {
-            let start = instances.pushed_items::<Instance>();
+        for pass in passes {
+            for (fills, surface, batch) in self.batches.iter_mut(pass.batch_store_mut()) {
+                let start = instances.pushed_items::<Instance>();
 
-            for fill in fills.iter() {
-                Self::prepare_fill(
-                    &mut self.scanner,
-                    &mut self.band_curves,
-                    &mut curve_writer,
-                    &mut instances,
-                    fill,
-                    ctx.transforms,
-                );
+                for fill in fills.iter() {
+                    Self::prepare_fill(
+                        &mut self.scanner,
+                        &mut self.band_curves,
+                        &mut curve_writer,
+                        &mut instances,
+                        fill,
+                        ctx.transforms,
+                    );
+                }
+
+                let end = instances.pushed_items::<Instance>();
+                batch.instances = start..end;
+
+                let idx = shaders.prepare(RenderPipelineKey::new(
+                    self.geometry,
+                    batch.pattern.shader,
+                    batch.pattern.blend_mode.with_alpha(true),
+                    surface.draw_config(true, None),
+                ));
+                batch.pipeline_idx = Some(idx);
             }
-
-            let end = instances.pushed_items::<Instance>();
-            batch.instances = start..end;
-
-            let idx = shaders.prepare(RenderPipelineKey::new(
-                self.geometry,
-                batch.pattern.shader,
-                batch.pattern.blend_mode.with_alpha(true),
-                surface.draw_config(true, None),
-            ));
-            batch.pipeline_idx = Some(idx);
         }
 
         let has_curve_data = curve_writer.pushed_bytes() > 0;
@@ -339,8 +340,9 @@ impl core::Renderer for VgerRenderer {
         render_pass.set_vertex_buffer(0, instance_buffer);
         render_pass.set_bind_group(1, &self.bind_group, &[]);
 
+        let store = ctx.batch_store.expect("vger: missing batch store");
         for batch_id in commands {
-            let (_, _, batch) = self.batches.get(batch_id.index);
+            let (_, _, batch) = self.batches.get(store, batch_id.index);
             let pipeline = ctx.render_pipelines.get(batch.pipeline_idx.unwrap()).unwrap();
 
             helper.resolve_and_bind(2, batch.pattern.bindings, ctx.bindings, render_pass);

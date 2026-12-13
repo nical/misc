@@ -6,7 +6,7 @@ use core::lyon::path::PathEvent;
 use core::bytemuck;
 use core::gpu::{StreamId, UploadStats};
 use core::pattern::BuiltPattern;
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{
     BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId,
     ZIndex,
@@ -63,7 +63,7 @@ pub struct SlugRenderer {
     geometry: GeometryId,
     bind_group_layout: BindGroupLayoutId,
 
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
 
     // CPU-side data rebuilt each frame.
     builder: ShapeBuilder,
@@ -84,7 +84,7 @@ impl SlugRenderer {
             renderer_id,
             geometry,
             bind_group_layout,
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             builder: ShapeBuilder::new(),
             instances: Vec::new(),
             resources: None,
@@ -94,7 +94,6 @@ impl SlugRenderer {
     }
 
     pub fn begin_frame(&mut self) {
-        self.batches.clear();
         self.builder.clear();
         self.instances.clear();
         self.instances_stream = None;
@@ -102,7 +101,7 @@ impl SlugRenderer {
     }
 
     pub fn fill_path(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: impl Into<FilledPath>,
@@ -142,8 +141,8 @@ impl SlugRenderer {
 impl core::Renderer for SlugRenderer {
     fn name(&self) -> &'static str { "slug" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, _passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -154,8 +153,8 @@ impl core::Renderer for SlugRenderer {
         let mut gpu_instances = worker_data.instances.write(stream, 0);
         self.instances_stream = Some(stream);
 
-        let mut batches = self.batches.take();
-        for (items, surface, batch_info) in batches.iter_mut() {
+        for pass in passes {
+            for (items, surface, batch_info) in self.batches.iter_mut(pass.batch_store_mut()) {
             let start = gpu_instances.pushed_bytes()
                 / std::mem::size_of::<ShapeInstance>() as u32;
 
@@ -200,8 +199,8 @@ impl core::Renderer for SlugRenderer {
                 surface.draw_config(true, None),
             ));
             batch_info.pipeline_idx = Some(idx);
+            }
         }
-        self.batches = batches;
         self.resources_dirty = true;
     }
 
@@ -246,8 +245,9 @@ impl core::Renderer for SlugRenderer {
 
         render_pass.set_bind_group(1, &resources.bind_group, &[]);
 
+        let store = ctx.batch_store.expect("slug: missing batch store");
         for batch_id in commands {
-            let (_, _, batch_info) = self.batches.get(batch_id.index);
+            let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             if batch_info.instances.is_empty() {
                 continue;
             }

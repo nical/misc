@@ -177,8 +177,9 @@ impl Instance {
         };
 
         let mut start = Instant::now();
+        let passes = &mut frame.passes.render_passes;
         for (idx, renderer) in renderers.iter_mut().enumerate() {
-            renderer.prepare(&mut ctx, &frame.passes.render_passes);
+            renderer.prepare(&mut ctx, passes);
             let end = Instant::now();
             stats.renderers[idx].prepare_time += ms(end - start);
             start = end;

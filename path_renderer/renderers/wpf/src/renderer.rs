@@ -1,6 +1,6 @@
 use core::render_task::RenderTaskAdress;
 use core::{bytemuck, wgpu, BindingsId, PrepareContext};
-use core::batching::{BatchFlags, BatchList};
+use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId, ZIndex};
 use core::gpu::GpuBufferWriter;
 use core::shading::{GeometryId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
@@ -91,7 +91,7 @@ pub struct WpfMeshRenderer {
     renderer_id: RendererId,
     builder: PathBuilder,
 
-    batches: BatchList<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo>,
     draws: Vec<Draw>,
     geometry: GeometryId,
 }
@@ -106,7 +106,7 @@ impl WpfMeshRenderer {
             builder: PathBuilder::new(),
 
             draws: Vec::new(),
-            batches: BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             geometry,
         }
     }
@@ -117,11 +117,10 @@ impl WpfMeshRenderer {
 
     pub fn begin_frame(&mut self) {
         self.draws.clear();
-        self.batches.clear();
     }
 
     pub fn fill_path<P: Into<FilledPath>>(
-        &mut self,
+        &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
         path: P,
@@ -130,7 +129,7 @@ impl WpfMeshRenderer {
         self.fill_shape(ctx, transform, Shape::Path(path.into()), pattern);
     }
 
-    fn fill_shape(&mut self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
+    fn fill_shape(&self, ctx: &mut RenderPassContext, transform: &Transform, shape: Shape, pattern: BuiltPattern) {
         let transform_id = transform.id();
         let z_index = ctx.z_indices.push();
 
@@ -159,8 +158,8 @@ impl WpfMeshRenderer {
         );
     }
 
-    pub fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
-        if self.batches.is_empty() {
+    pub fn prepare_impl(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
             return;
         }
 
@@ -171,15 +170,11 @@ impl WpfMeshRenderer {
         let mut prim_buffer = worker_data.u32_buffer.write_items::<EncodedPrimitiveInfo>();
 
         let id = self.renderer_id;
-        let mut batches = self.batches.take();
         for pass in passes {
-            for batch_id in pass
-                .batches()
-                .iter()
-                .filter(|batch| batch.renderer == id)
-            {
-                let (commands, surface, info) = &mut batches.get_mut(batch_id.index);
-                let surface_size = pass.surface_size();
+            let surface_size = pass.surface_size();
+            let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            for batch_id in batch_ids.iter().filter(|batch| batch.renderer == id) {
+                let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
                 let draw_start = self.draws.len() as u32;
                 let mut key = commands
@@ -229,8 +224,6 @@ impl WpfMeshRenderer {
                 info.draws = draws;
             }
         }
-
-        self.batches = batches;
     }
 
     fn prepare_fill(&mut self, fill: &Fill, surface_size: SurfaceIntSize, transforms: &Transforms, vertices: &mut GpuBufferWriter, u32_buffer: &mut GpuBufferWriter) {
@@ -301,7 +294,7 @@ impl WpfMeshRenderer {
 impl core::Renderer for WpfMeshRenderer {
     fn name(&self) -> &'static str { "wpf" }
 
-    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &[BuiltRenderPass]) {
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
         self.prepare_impl(ctx, passes);
     }
 
@@ -319,8 +312,9 @@ impl core::Renderer for WpfMeshRenderer {
 
         let mut helper = DrawHelper::new();
 
+        let store = ctx.batch_store.expect("wpf: missing batch store");
         for batch_id in commands {
-            let (_, _, batch_info) = self.batches.get(batch_id.index);
+            let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             for draw in &self.draws[usize_range(batch_info.draws.clone())] {
                 let pipeline = ctx.render_pipelines.get(draw.pipeline_idx).unwrap();
 

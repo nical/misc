@@ -11,7 +11,7 @@ pub mod occlusion;
 mod flatten;
 mod simd4;
 
-use core::batching::RendererId;
+use core::batching::{RendererId, BatchHandle};
 use core::render_task::RenderTaskAdress;
 use core::wgpu;
 use core::units::{LocalSpace, SurfaceSpace, SurfaceRect};
@@ -356,7 +356,7 @@ impl Tiling {
             no_opaque_batches: options.no_opaque_batches,
             back_to_front: options.occlusion.cpu || options.occlusion.gpu,
             tiler: crate::tiler::Tiler::new(),
-            batches: core::batching::BatchList::new(renderer_id),
+            batches: BatchHandle::new(renderer_id),
             geometry: self.geometry,
             mask_instances: None,
             opaque_instances: None,
