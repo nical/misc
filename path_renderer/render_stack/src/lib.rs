@@ -1,6 +1,6 @@
 #![allow(mismatched_lifetime_syntaxes)]
 
-use core::allocator::frame::FrameAllocator;
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::compute_pass::{ComputePassBuilder, ComputePassContext};
 use core::instance::{FrameResources, Passes};
 use core::render_pass::{BuiltRenderPass, RenderPassBuilder, RenderPassContext, ColorAttachment};
@@ -486,7 +486,10 @@ impl RenderStack {
         self.flush_into(&mut |built_pass| passes.push_render_pass(built_pass));
 
         // Build the resource table.
-        let mut resource_table = Vec::with_capacity(self.resources.len());
+        let mut resource_table = FrameVec::with_capacity_in(
+            self.resources.len(),
+            self.frame_allocator.clone(),
+        );
         for resource in &self.resources {
             resource_table.push(resources.allocate(*resource));
         }

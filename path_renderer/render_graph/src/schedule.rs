@@ -2,6 +2,7 @@ use core::units::SurfaceIntSize;
 use std::ops::Range;
 
 use core::smallvec::SmallVec;
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::instance::{Passes, FrameResources};
 use core::render_pass::{BuiltRenderPass, ColorAttachment};
 use core::resources::{Allocation, BufferKind, ResourceIndex, ResourceKey, ResourceKind, TextureKind};
@@ -500,7 +501,10 @@ pub fn schedule_graph(
 
     // This is not great. Maybe the table should contain Option<ResourceIndex>.
     let default = ResourceIndex::temporary(u16::MAX);
-    let mut resource_table = Vec::with_capacity(virtual_resources.len());
+    let mut resource_table = FrameVec::with_capacity_in(
+        virtual_resources.len(),
+        FrameAllocator::fallback(),
+    );
     for res in &virtual_resources {
         resource_table.push(res.resolved_index.unwrap_or(default));
     }

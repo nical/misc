@@ -100,6 +100,7 @@ impl Instance {
         }
 
         let bump_allocator = FrameAllocatorStorage::new(self.chunks.clone());
+        let allocator = bump_allocator.allocator();
 
         Frame {
             f32_buffer: self
@@ -127,10 +128,10 @@ impl Instance {
                 .common
                 .instances
                 .begin_frame(self.staging_buffers.clone()),
-            transforms: Transforms::new_in(bump_allocator.allocator()),
-            passes: Passes::new_in(bump_allocator.allocator()),
+            transforms: Transforms::new_in(allocator.clone()),
+            passes: Passes::new_in(allocator.clone()),
+            resources: FrameResources::new_in(num_namespaces, allocator),
             bump_allocator,
-            resources: FrameResources::new(num_namespaces),
             allocators,
             index,
         }
@@ -405,9 +406,9 @@ pub struct Frame {
     pub instances: GpuStreams,
     pub transforms: Transforms,
     pub passes: Passes,
-    /// Must be dropped after `passes`.
-    bump_allocator: FrameAllocatorStorage,
     pub resources: FrameResources,
+    /// Must be dropped after all frame-allocated data.
+    bump_allocator: FrameAllocatorStorage,
     allocators: Vec<WorkerAllocators>,
     index: u32,
 }
@@ -457,7 +458,7 @@ impl RenderStats {
 struct Bindings<'l> {
     external_inputs: &'l [Option<&'l wgpu::BindGroup>],
     external_attachments: &'l [Option<&'l wgpu::TextureView>],
-    resource_maps: &'l [Vec<ResourceIndex>],
+    resource_maps: &'l [FrameVec<ResourceIndex>],
     resources: &'l [GpuResource],
 }
 
@@ -581,21 +582,25 @@ impl Passes {
 }
 
 pub struct FrameResources {
-    available: Vec<(ResourceKey, Vec<u16>)>,
-    resources: Vec<ResourceKey>,
+    available: FrameVec<(ResourceKey, FrameVec<u16>)>,
+    resources: FrameVec<ResourceKey>,
 
-    bindings: Vec<Vec<ResourceIndex>>,
+    bindings: FrameVec<FrameVec<ResourceIndex>>,
 }
 
 impl FrameResources {
     pub fn new(num_binding_namespaces: usize) -> Self {
-        let mut bindings = Vec::with_capacity(num_binding_namespaces);
+        Self::new_in(num_binding_namespaces, FrameAllocator::fallback())
+    }
+
+    pub fn new_in(num_binding_namespaces: usize, allocator: FrameAllocator) -> Self {
+        let mut bindings = FrameVec::with_capacity_in(num_binding_namespaces, allocator.clone());
         for _ in 0..num_binding_namespaces {
-            bindings.push(Vec::new());
+            bindings.push(FrameVec::new_in(allocator.clone()));
         }
         FrameResources {
-            available: Vec::with_capacity(32),
-            resources: Vec::with_capacity(32),
+            available: FrameVec::with_capacity_in(32, allocator.clone()),
+            resources: FrameVec::with_capacity_in(32, allocator),
             bindings,
         }
     }
@@ -628,7 +633,8 @@ impl FrameResources {
             }
         }
         if pool_idx == self.available.len() {
-            self.available.push((descriptor, Vec::with_capacity(8)));
+            let allocator = self.available.allocator().clone();
+            self.available.push((descriptor, FrameVec::with_capacity_in(8, allocator)));
         }
 
         self.available[pool_idx].1.push(index.index);
@@ -638,7 +644,11 @@ impl FrameResources {
         &self.resources
     }
 
-    pub fn set_resource_table(&mut self, namespace: BindingsNamespace, table: Vec<ResourceIndex>) {
+    pub fn set_resource_table(
+        &mut self,
+        namespace: BindingsNamespace,
+        table: FrameVec<ResourceIndex>,
+    ) {
         self.bindings[namespace.0 as usize] = table;
     }
 }
