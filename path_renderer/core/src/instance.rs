@@ -173,9 +173,10 @@ impl Instance {
             allocators: &frame.allocators[num_workers - 1],
         });
 
-        let mut compute_requests = ComputeRequests::new_in(bump_allocator);
+        let mut compute_requests = ComputeRequests::new_in(bump_allocator.clone());
         let mut ctx = PrepareContext {
             transforms: &frame.transforms,
+            allocator: bump_allocator.clone(),
             compute: &mut compute_requests,
             workers: self.workers.ctx_with(&mut worker_data[..]),
             staging_buffers: self.staging_buffers.clone(),
@@ -332,6 +333,10 @@ impl Instance {
         stats.draw_calls = stats.renderers.iter().map(|s| s.draw_calls).sum();
 
         stats.render_time_ms = ms(Instant::now() - render_start_time);
+
+        for renderer in renderers.iter_mut() {
+            renderer.end_frame();
+        }
 
         stats
     }

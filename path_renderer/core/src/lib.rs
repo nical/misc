@@ -25,7 +25,8 @@ pub mod nine_patch;
 pub mod allocator;
 
 use shading::{Shaders, PrepareRenderPipelines, RenderPipelines};
-use crate::{allocator::frame::WorkerAllocators, batching::BatchId, render_pass::{RenderCommandId, RenderCommands}};
+use crate::allocator::frame::{FrameAllocator, WorkerAllocators};
+use crate::{batching::BatchId, render_pass::{RenderCommandId, RenderCommands}};
 pub use crate::shading::{SurfaceDrawConfig, SurfaceKind, StencilMode, DepthMode};
 
 use render_pass::BuiltRenderPass;
@@ -343,6 +344,8 @@ pub type PrepareWorkerContext<'a, 'b> = worker::Context<'a, (PrepareWorkerData<'
 /// Parameters for the renderering stage.
 pub struct PrepareContext<'a, 'b> {
     pub transforms: &'a Transforms,
+    /// Frame-scoped allocator for temporary and per-frame data.
+    pub allocator: FrameAllocator,
     /// Compute work to schedule among the frame's passes.
     pub compute: &'a mut compute_request::ComputeRequests,
     pub workers: PrepareWorkerContext<'a, 'b>,
@@ -387,6 +390,10 @@ pub trait Renderer {
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]);
 
     fn upload(&mut self, _ctx: &mut UploadContext) -> UploadStats { UploadStats::default() }
+
+    /// Drop or reset any frame-scoped state before the frame allocator is
+    /// dropped.
+    fn end_frame(&mut self) {}
 
     // TODO: does this need &mut self?
     fn add_render_commands(&self, batch: BatchId, commands: &mut RenderCommands) {
