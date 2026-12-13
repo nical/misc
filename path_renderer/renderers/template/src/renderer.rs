@@ -102,10 +102,8 @@ impl TemplateRenderer {
             &pattern.batch_key(),
             &aabb,
             batch_flags,
-            &mut || BatchInfo {
-                draws: 0..0,
-            },
-            &mut |mut batch, _clip| {
+            || BatchInfo { draws: 0..0 },
+            |mut batch, _clip| {
                 batch.push(Fill {
                     shape: shape.clone(),
                     pattern,

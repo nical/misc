@@ -121,14 +121,14 @@ impl SlugRenderer {
             &pattern.batch_key(),
             &aabb,
             BatchFlags::empty(),
-            &mut || BatchInfo {
+            || BatchInfo {
                 instances: 0..0,
                 pattern,
                 pipeline_idx: None,
             },
-            &mut |mut batch, task| {
+            |mut batch, task| {
                 batch.push(Fill {
-                    path: path.clone(),
+                    path,
                     transform: transform_id,
                     z_index,
                     pattern,

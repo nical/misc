@@ -87,13 +87,15 @@ impl VgerRenderer {
         true
     }
 
-    pub fn fill_path(
+    pub fn fill_path<P: Into<FilledPath>>(
         &self,
         ctx: &mut RenderPassContext,
         transform: &Transform,
-        path: &FilledPath,
+        path: P,
         pattern: BuiltPattern,
     ) {
+        let path = path.into();
+
         let z_index = ctx.z_indices.push();
         let transform_id = transform.id();
         let aabb = transform.matrix().outer_transformed_box(path.path.aabb());
@@ -103,14 +105,14 @@ impl VgerRenderer {
             &pattern.batch_key(),
             &aabb,
             BatchFlags::empty(),
-            &mut || BatchInfo {
+            || BatchInfo {
                 instances: 0..0,
                 pattern,
                 pipeline_idx: None,
             },
-            &mut |mut batch, task| {
+            |mut batch, task| {
                 batch.push(Fill {
-                    path: path.clone(),
+                    path,
                     transform: transform_id,
                     z_index,
                     pattern,

@@ -147,9 +147,9 @@ impl WpfMeshRenderer {
                 draws: 0..0,
                 blend_mode: pattern.blend_mode.with_alpha(true),
             },
-            &mut |mut batch, task| {
+            |mut batch, task| {
                 batch.push(Fill {
-                    shape: shape.clone(),
+                    shape,
                     render_task: task.gpu_address,
                     pattern,
                     transform: transform_id,

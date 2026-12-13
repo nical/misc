@@ -169,8 +169,8 @@ impl ComputeFillRenderer {
         self.batches.add_compute(
             ctx,
             &key,
-            &mut || Batch { target, first_fill: 0 },
-            &mut |mut batch| batch.push(Fill { rect, color }),
+            || Batch { target, first_fill: 0 },
+            |mut batch| batch.push(Fill { rect, color }),
         );
     }
 }

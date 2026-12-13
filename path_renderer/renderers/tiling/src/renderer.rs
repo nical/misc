@@ -155,16 +155,16 @@ impl TileRenderer {
         }
 
         self.batches.add(ctx, &pattern.batch_key(), &aabb, BatchFlags::empty(),
-            &mut || BatchInfo {
+            || BatchInfo {
                 pattern,
                 opaque_draw: None,
                 masked_draw: None,
                 blend_mode: pattern.blend_mode,
                 compute_batch: None,
             },
-            &mut |mut batch, task| {
+            |mut batch, task| {
                 batch.push(Fill {
-                    shape: shape.clone(),
+                    shape,
                     task: *task,
                     pattern,
                     transform: transform_id,

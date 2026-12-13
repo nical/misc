@@ -242,11 +242,8 @@ impl MeshRenderer {
             &pattern.batch_key(),
             &aabb,
             batch_flags,
-            &mut || BatchInfo {
-                pattern,
-                draw: None,
-            },
-            &mut |mut batch, task| {
+            || BatchInfo { pattern, draw: None },
+            |mut batch, task| {
                 batch.push(Fill {
                     shape: shape.clone(),
                     pattern,

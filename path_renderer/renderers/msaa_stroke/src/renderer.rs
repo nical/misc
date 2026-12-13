@@ -173,11 +173,11 @@ impl MsaaStrokeRenderer {
             &pattern.batch_key(),
             &aabb,
             batch_flags,
-            &mut || BatchInfo {
+            || BatchInfo {
                 draws: 0..0,
                 blend_mode: pattern.blend_mode,
             },
-            &mut |mut batch, task| {
+            |mut batch, task| {
                 batch.push(Stroke {
                     shape: shape.clone(),
                     pattern,

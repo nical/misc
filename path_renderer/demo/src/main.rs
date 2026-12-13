@@ -2218,7 +2218,7 @@ impl FillPath for VgerRenderer {
         path: FilledPath,
         pattern: BuiltPattern,
     ) {
-        self.fill_path(ctx, transform, &path, pattern);
+        self.fill_path(ctx, transform, path, pattern);
     }
 }
 
@@ -2230,7 +2230,7 @@ impl FillPath for BandsRenderer {
         path: FilledPath,
         pattern: BuiltPattern,
     ) {
-        self.fill_path(ctx, transform, &path, pattern);
+        self.fill_path(ctx, transform, path, pattern);
     }
 }
 

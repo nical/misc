@@ -255,7 +255,7 @@ impl StencilAndCoverRenderer {
             &(pattern.batch_key() | (stencil_key << 32)),
             &aabb,
             flags,
-            &mut || BatchInfo {
+            || BatchInfo {
                 draws: 0..0,
                 worker_index: None,
                 pattern_shader: pattern.shader,
@@ -263,9 +263,9 @@ impl StencilAndCoverRenderer {
                 stencil_mode,
                 blend_mode: if opaque_batch { BlendMode::Overwrite } else { pattern.blend_mode },
             },
-            &mut |mut batch, view| {
+            |mut batch, view| {
                 batch.push(Fill {
-                    shape: shape.clone(),
+                    shape,
                     task: *view,
                     pattern,
                     transform: transform.id(),

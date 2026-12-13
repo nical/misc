@@ -557,8 +557,8 @@ impl<T, I> BatchList<T, I> {
         batch_key: &BatchKey,
         aabb: &Rect,
         mut flags: BatchFlags,
-        or_add: &mut impl FnMut() -> I,
-        then: &mut impl FnMut(BatchRef<T, I>, &RenderTask),
+        or_add: impl FnOnce() -> I,
+        then: impl FnOnce(BatchRef<T, I>, &RenderTask),
     ) {
         let mut skip_scissor = !batcher.may_need_scissor;
         skip_scissor = skip_scissor || flags.contains(BatchFlags::NEED_SCISSOR_RECT)
@@ -598,8 +598,8 @@ impl<T, I> BatchList<T, I> {
         &mut self,
         batcher: &mut ComputeBatcher,
         batch_key: &BatchKey,
-        or_add: &mut impl FnMut() -> I,
-        then: &mut impl FnMut(BatchRef<T, I>),
+        or_add: impl FnOnce() -> I,
+        then: impl FnOnce(BatchRef<T, I>),
     ) {
         let new_batch_index = self.batches.len() as u32;
         let batch_index =
@@ -815,8 +815,8 @@ impl<T, I> BatchHandle<T, I> {
         batch_key: &BatchKey,
         aabb: &Rect,
         flags: BatchFlags,
-        or_add: &mut impl FnMut() -> I,
-        then: &mut impl FnMut(BatchRef<T, I>, &RenderTask),
+        or_add: impl FnOnce() -> I,
+        then: impl FnOnce(BatchRef<T, I>, &RenderTask),
     ) where
         T: 'static + Send,
         I: 'static + Send,
@@ -832,8 +832,8 @@ impl<T, I> BatchHandle<T, I> {
         &self,
         ctx: &mut ComputePassContext,
         batch_key: &BatchKey,
-        or_add: &mut impl FnMut() -> I,
-        then: &mut impl FnMut(BatchRef<T, I>),
+        or_add: impl FnOnce() -> I,
+        then: impl FnOnce(BatchRef<T, I>),
     ) where
         T: 'static + Send,
         I: 'static + Send,

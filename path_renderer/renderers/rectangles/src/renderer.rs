@@ -136,14 +136,14 @@ impl RectangleRenderer {
                 &pattern.batch_key(),
                 &aabb,
                 BatchFlags::ORDER_INDEPENDENT,
-                &mut || Batch {
+                || Batch {
                     instances: 0..0,
                     pattern,
                     opaque: true,
                     edge_aa: true,
                     pipeline_idx: None,
                 },
-                &mut |mut batch, task| {
+                |mut batch, task| {
                     batch.push(Instance {
                         local_rect: local_rect.cast_unit(),
                         z_index,
@@ -171,14 +171,14 @@ impl RectangleRenderer {
             &pattern.batch_key(),
             &aabb,
             batch_flags,
-            &mut || Batch {
+            || Batch {
                 instances: 0..0,
                 pattern,
                 opaque: use_opaque_pass,
                 edge_aa: false,
                 pipeline_idx: None,
             },
-            &mut |mut batch, task| {
+            |mut batch, task| {
                 batch.batch_data().edge_aa |= aa != Sides::NONE;
                 batch.push(Instance {
                     local_rect: local_rect.cast_unit(),
