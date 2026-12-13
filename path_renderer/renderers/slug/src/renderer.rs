@@ -6,6 +6,7 @@ use core::lyon::path::PathEvent;
 use core::bytemuck;
 use core::gpu::{StreamId, UploadStats};
 use core::pattern::BuiltPattern;
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{
     BuiltRenderPass, RenderCommandId, RenderPassConfig, RenderPassContext, RendererId,
@@ -67,7 +68,7 @@ pub struct SlugRenderer {
 
     // CPU-side data rebuilt each frame.
     builder: ShapeBuilder,
-    instances: Vec<ShapeInstance>,
+    instances: FrameVec<ShapeInstance>,
 
     resources: Option<GpuResources>,
     instances_stream: Option<StreamId>,
@@ -86,7 +87,7 @@ impl SlugRenderer {
             bind_group_layout,
             batches: BatchHandle::new(renderer_id),
             builder: ShapeBuilder::new(),
-            instances: Vec::new(),
+            instances: FrameVec::new_in(FrameAllocator::fallback()),
             resources: None,
             instances_stream: None,
             resources_dirty: false,
@@ -146,6 +147,7 @@ impl core::Renderer for SlugRenderer {
             return;
         }
 
+        self.instances = FrameVec::new_in(ctx.allocator.clone());
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
         let mut f32_buffer = worker_data.f32_buffer.write();
@@ -202,6 +204,10 @@ impl core::Renderer for SlugRenderer {
             }
         }
         self.resources_dirty = true;
+    }
+
+    fn end_frame(&mut self) {
+        self.instances = FrameVec::new_in(FrameAllocator::fallback());
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
