@@ -1,5 +1,6 @@
 #![allow(unused)]
 
+use core::allocator::frame::FrameAllocator;
 use core::gpu::{gpu_buffer, GpuBufferAddress};
 use core::instance::{Frame, Instance, RenderStats};
 use core::lyon::algorithms::{offset, stroke};
@@ -107,7 +108,7 @@ struct Renderers {
 }
 
 impl Renderers {
-    fn begin_frame(&mut self) {
+    fn begin_frame(&mut self, allocator: FrameAllocator) {
         self.tiling.begin_frame();
         self.stencil.begin_frame();
         self.meshes.begin_frame();
@@ -118,7 +119,7 @@ impl Renderers {
         self.vger.begin_frame();
         self.bands.begin_frame();
         if let Some(compute_fill) = &mut self.compute_fill {
-            compute_fill.begin_frame();
+            compute_fill.begin_frame(allocator);
         }
     }
 
@@ -822,7 +823,7 @@ impl App {
             frame.bump_allocator(),
         );
 
-        self.renderers.begin_frame();
+        self.renderers.begin_frame(frame.bump_allocator());
 
         self.overlay.begin_frame();
 

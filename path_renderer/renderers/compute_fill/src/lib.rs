@@ -5,6 +5,7 @@
 //! `ComputePassContext` and the target is a `BindingsId` resolved at
 //! encoding time.
 
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::BatchHandle;
 use core::bytemuck;
 use core::compute_pass::ComputePassContext;
@@ -114,8 +115,8 @@ impl ComputeFill {
     pub fn new_renderer(&self, id: RendererId) -> ComputeFillRenderer {
         ComputeFillRenderer {
             batches: BatchHandle::new(id),
-            targets: Vec::new(),
-            fill_data: Vec::new(),
+            targets: FrameVec::new_in(FrameAllocator::fallback()),
+            fill_data: FrameVec::new_in(FrameAllocator::fallback()),
             uniforms: None,
             fill_bind_group: None,
             pipeline: self.pipeline.clone(),
@@ -129,9 +130,9 @@ impl ComputeFill {
 pub struct ComputeFillRenderer {
     batches: BatchHandle<Fill, Batch>,
     /// Targets used this frame. The batch key is the index in this list.
-    targets: Vec<BindingsId>,
+    targets: FrameVec<BindingsId>,
     /// Uniform data for all fills, with `uniform_stride` bytes per fill.
-    fill_data: Vec<u8>,
+    fill_data: FrameVec<u8>,
     uniforms: Option<wgpu::Buffer>,
     fill_bind_group: Option<wgpu::BindGroup>,
     pipeline: wgpu::ComputePipeline,
@@ -141,8 +142,8 @@ pub struct ComputeFillRenderer {
 }
 
 impl ComputeFillRenderer {
-    pub fn begin_frame(&mut self) {
-        self.targets.clear();
+    pub fn begin_frame(&mut self, allocator: FrameAllocator) {
+        self.targets = FrameVec::new_in(allocator);
     }
 
     /// Fill `rect` (in pixels of the target texture) with a solid color.
@@ -179,8 +180,8 @@ impl Renderer for ComputeFillRenderer {
         "compute_fill"
     }
 
-    fn prepare(&mut self, _ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
-        self.fill_data.clear();
+    fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        self.fill_data = FrameVec::new_in(ctx.allocator.clone());
         let stride = self.uniform_stride as usize;
         let mut fill_idx = 0;
         for pass in passes {
@@ -206,6 +207,12 @@ impl Renderer for ComputeFillRenderer {
             }
             }
         }
+    }
+
+    fn end_frame(&mut self) {
+        let allocator = FrameAllocator::fallback();
+        self.targets = FrameVec::new_in(allocator.clone());
+        self.fill_data = FrameVec::new_in(allocator);
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
