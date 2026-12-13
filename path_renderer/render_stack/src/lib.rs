@@ -14,13 +14,13 @@ use guillotiere::{AllocatorOptions, SimpleAtlasAllocator};
 type ResourceIndex = u16;
 
 pub struct RenderStack {
-    levels: Vec<StackLevel>,
+    levels: FrameVec<StackLevel>,
     current: usize,
-    resources: Vec<ResourceKey>,
+    resources: FrameVec<ResourceKey>,
     /// Per-kind configuration for the atlases of pooled levels.
-    allocations: Vec<AllocationParameters>,
+    allocations: FrameVec<AllocationParameters>,
     /// Render passes that were flushed before calling finish.
-    built_render_passes: Vec<BuiltRenderPass>,
+    built_render_passes: FrameVec<BuiltRenderPass>,
     bindings_namespace: BindingsNamespace,
     frame_allocator: FrameAllocator,
 }
@@ -44,17 +44,21 @@ impl RenderStack {
         allocations: &[AllocationParameters],
         frame_allocator: FrameAllocator,
     ) -> Self {
-        let mut levels = Vec::with_capacity(8);
+        let mut levels = FrameVec::with_capacity_in(8, frame_allocator.clone());
         // Push a dummy root level so that the current level
         // always points to a valid index.
         levels.push(StackLevel::Root);
 
+        let mut allocation_table =
+            FrameVec::with_capacity_in(allocations.len(), frame_allocator.clone());
+        allocation_table.extend_from_slice(allocations);
+
         RenderStack {
             levels,
-            resources: Vec::new(),
-            allocations: allocations.to_vec(),
+            resources: FrameVec::new_in(frame_allocator.clone()),
+            allocations: allocation_table,
             current: 0,
-            built_render_passes: Vec::with_capacity(16),
+            built_render_passes: FrameVec::with_capacity_in(16, frame_allocator.clone()),
             bindings_namespace: namespace,
             frame_allocator,
         }
@@ -434,7 +438,10 @@ impl RenderStack {
     }
 
     pub fn flush(&mut self) {
-        let mut passes = std::mem::take(&mut self.built_render_passes);
+        let mut passes = std::mem::replace(
+            &mut self.built_render_passes,
+            FrameVec::new_in(self.frame_allocator.clone()),
+        );
         passes.reserve(self.levels.len() - self.current);
         self.flush_into(&mut |built_pass| passes.push(built_pass));
         self.built_render_passes = passes;
@@ -478,7 +485,11 @@ impl RenderStack {
 
     pub fn finish(mut self, passes: &mut Passes, resources: &mut FrameResources) {
         // Push render passes we have previously flushed (if any)
-        for built_pass in self.built_render_passes.drain(..) {
+        let flushed = std::mem::replace(
+            &mut self.built_render_passes,
+            FrameVec::new_in(self.frame_allocator.clone()),
+        );
+        for built_pass in flushed {
             passes.push_render_pass(built_pass);
         }
 
