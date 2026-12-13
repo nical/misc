@@ -20,6 +20,7 @@ members = [
     "patterns/corner",
     "testing/utils",
     "testing/core_test",
+    "testing/batching_bench",
     "testing/tiling_bench",
     "document",
     "demo",

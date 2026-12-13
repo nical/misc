@@ -1,0 +1,21 @@
+[package]
+name = "batching_bench"
+version = "0.1.0"
+edition = "2021"
+workspace = "../.."
+
+[[bin]]
+name = "batching_bench"
+path = "src/main.rs"
+
+[dependencies]
+core = { path = "../../core" }
+pattern_checkerboard = { path = "../../patterns/checkerboard" }
+pattern_color = { path = "../../patterns/color" }
+pattern_gradients = { path = "../../patterns/gradients" }
+rectangles = { path = "../../renderers/rectangles" }
+template = { path = "../../renderers/template" }
+tess = { path = "../../renderers/tess" }
+tiling = { path = "../../renderers/tiling" }
+wpf = { path = "../../renderers/wpf" }
+wgpu = { version = "28.0.0", features = ["noop"] }
