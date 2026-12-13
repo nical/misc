@@ -1,6 +1,7 @@
 #![allow(unused)]
 //! An empty render that serves as a template for quickly adding new renderers
 
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::pattern::BuiltPattern;
 use core::resources::{CommonGpuResources, GpuResources};
 use core::transform::{Transform, TransformId, Transforms};
@@ -50,7 +51,7 @@ pub struct TemplateRenderer {
     renderer_id: RendererId,
 
     batches: BatchHandle<Fill, BatchInfo>,
-    draws: Vec<Draw>,
+    draws: FrameVec<Draw>,
 }
 
 impl TemplateRenderer {
@@ -60,7 +61,7 @@ impl TemplateRenderer {
         TemplateRenderer {
             renderer_id,
 
-            draws: Vec::new(),
+            draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(renderer_id),
         }
     }
@@ -132,6 +133,7 @@ impl core::Renderer for TemplateRenderer {
             return;
         }
 
+        self.draws = FrameVec::new_in(ctx.allocator.clone());
         let id = self.renderer_id;
         for pass in passes {
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
@@ -161,6 +163,10 @@ impl core::Renderer for TemplateRenderer {
             }
         }
 
+    }
+
+    fn end_frame(&mut self) {
+        self.draws = FrameVec::new_in(FrameAllocator::fallback());
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
