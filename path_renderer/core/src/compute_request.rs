@@ -10,6 +10,7 @@
 //! group is encoded in a compute pass of its own, right before the render
 //! pass it runs before.
 
+use crate::allocator::frame::{FrameAllocator, FrameVec};
 use crate::render_pass::RenderCommandId;
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -64,12 +65,18 @@ impl ComputeRequest {
 
 /// The compute requests of a frame.
 pub struct ComputeRequests {
-    requests: Vec<ComputeRequest>,
+    requests: FrameVec<ComputeRequest>,
 }
 
 impl ComputeRequests {
     pub fn new() -> Self {
-        ComputeRequests { requests: Vec::new() }
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
+        ComputeRequests {
+            requests: FrameVec::new_in(allocator),
+        }
     }
 
     pub fn request(&mut self, request: ComputeRequest) -> ComputeRequestId {
@@ -100,13 +107,12 @@ impl ComputeRequests {
     /// Panics if the bounds of a request cannot be satisfied.
     pub(crate) fn schedule(&self, num_render_passes: usize) -> ComputeSchedule {
         let n = self.requests.len();
+        let allocator = self.requests.allocator().clone();
 
-        let mut lo: Vec<RenderPassIndex> = self.requests.iter()
-            .map(|r| r.after.map_or(0, |pass| pass + 1))
-            .collect();
-        let mut hi: Vec<RenderPassIndex> = self.requests.iter()
-            .map(|r| r.before.unwrap_or(num_render_passes))
-            .collect();
+        let mut lo: FrameVec<RenderPassIndex> = FrameVec::with_capacity_in(n, allocator.clone());
+        lo.extend(self.requests.iter().map(|r| r.after.map_or(0, |pass| pass + 1)));
+        let mut hi: FrameVec<RenderPassIndex> = FrameVec::with_capacity_in(n, allocator.clone());
+        hi.extend(self.requests.iter().map(|r| r.before.unwrap_or(num_render_passes)));
 
         // Dependencies always point to earlier requests, so a forward sweep
         // propagates the lower bounds down the chains and a backward sweep
@@ -135,15 +141,16 @@ impl ComputeRequests {
         // After the dependency sweeps, a request's bounds are greater or equal
         // to the bounds of its dependencies, so it is sorted after them and
         // lands in the same group or a later one.
-        let mut order: Vec<usize> = (0..n).collect();
+        let mut order: FrameVec<usize> = FrameVec::with_capacity_in(n, allocator.clone());
+        order.extend(0..n);
         order.sort_unstable_by_key(|&i| (lo[i], hi[i], i));
 
         let mut schedule = ComputeSchedule {
-            commands: Vec::with_capacity(n),
-            groups: Vec::new(),
+            commands: FrameVec::with_capacity_in(n, allocator.clone()),
+            groups: FrameVec::new_in(allocator.clone()),
             next_group: 0,
         };
-        let mut members = Vec::new();
+        let mut members = FrameVec::new_in(allocator);
         let mut group_hi = RenderPassIndex::MAX;
         for i in order {
             if lo[i] > group_hi {
@@ -170,10 +177,10 @@ impl Default for ComputeRequests {
 /// The compute requests of a frame, grouped by the render pass they run
 /// before.
 pub(crate) struct ComputeSchedule {
-    commands: Vec<RenderCommandId>,
+    commands: FrameVec<RenderCommandId>,
     /// The render pass each group runs before, in increasing order, and the
     /// group's range in `commands`.
-    groups: Vec<(RenderPassIndex, Range<usize>)>,
+    groups: FrameVec<(RenderPassIndex, Range<usize>)>,
     next_group: usize,
 }
 
@@ -183,7 +190,7 @@ impl ComputeSchedule {
     fn push_group(
         &mut self,
         before: RenderPassIndex,
-        members: &mut Vec<usize>,
+        members: &mut FrameVec<usize>,
         requests: &[ComputeRequest],
     ) {
         members.sort_unstable();

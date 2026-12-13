@@ -145,6 +145,7 @@ impl Instance {
         renderers: &mut [&mut dyn Renderer],
     ) -> RenderStats {
         let mut stats = RenderStats::new(renderers.len());
+        let bump_allocator = frame.bump_allocator();
 
         let prepare_start_time = Instant::now();
 
@@ -171,7 +172,7 @@ impl Instance {
             allocators: &frame.allocators[num_workers - 1],
         });
 
-        let mut compute_requests = ComputeRequests::new();
+        let mut compute_requests = ComputeRequests::new_in(bump_allocator);
         let mut ctx = PrepareContext {
             transforms: &frame.transforms,
             compute: &mut compute_requests,
