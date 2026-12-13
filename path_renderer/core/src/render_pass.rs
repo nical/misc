@@ -345,7 +345,7 @@ impl BuiltRenderPass {
         ctx: &mut PassEncoderContext,
         renderers: &[&mut dyn Renderer],
     ) {
-        let mut commands = RenderCommands::new();
+        let mut commands = RenderCommands::new_in(self.batch_store.allocator());
         for batch in &self.batches {
             commands.set_scissor_rect(&batch.scissor);
             let renderer_prepare_start = Instant::now();
@@ -479,23 +479,27 @@ struct SubPass {
 }
 
 pub struct RenderCommands {
-    ordered: Vec<RenderCommandId>,
-    order_independent: Vec<RenderCommandId>,
-    pre_passes: Vec<RenderCommandId>,
-    sub_passes: Vec<SubPass>,
-    requested_pre_pass: Vec<bool>,
+    ordered: FrameVec<RenderCommandId>,
+    order_independent: FrameVec<RenderCommandId>,
+    pre_passes: FrameVec<RenderCommandId>,
+    sub_passes: FrameVec<SubPass>,
+    requested_pre_pass: FrameVec<bool>,
     current_pass_start: u16,
     current_scissor: Option<ScissorRect>,
 }
 
 impl RenderCommands {
     pub fn new() -> Self {
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
         RenderCommands {
-            ordered: Vec::with_capacity(256),
-            order_independent: Vec::with_capacity(64),
-            sub_passes: Vec::new(),
-            pre_passes: Vec::new(),
-            requested_pre_pass: Vec::new(),
+            ordered: FrameVec::with_capacity_in(256, allocator.clone()),
+            order_independent: FrameVec::with_capacity_in(64, allocator.clone()),
+            sub_passes: FrameVec::new_in(allocator.clone()),
+            pre_passes: FrameVec::new_in(allocator.clone()),
+            requested_pre_pass: FrameVec::new_in(allocator),
             current_pass_start: 0,
             current_scissor: None,
         }
