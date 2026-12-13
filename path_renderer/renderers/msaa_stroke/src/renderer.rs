@@ -4,6 +4,7 @@ use core::{
     }, pattern::BuiltPattern, render_pass::{BuiltRenderPass, RenderCommandId}, render_task::RenderTaskAdress, shape::FilledPath, transform::Transform, units::LocalRect, wgpu
 };
 use core::transform::{TransformId, Transforms};
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{RenderPassContext, RendererId, RenderPassConfig, ZIndex};
 use core::shading::{Shaders, GeometryId, BindGroupLayoutId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
@@ -89,11 +90,11 @@ struct Draw {
 
 pub struct MsaaStrokeRenderer {
     renderer_id: RendererId,
-    path_data: Vec<PathData>,
+    path_data: FrameVec<PathData>,
     pub tolerance: f32,
 
     batches: BatchHandle<Stroke, BatchInfo>,
-    draws: Vec<Draw>,
+    draws: FrameVec<Draw>,
     instances: Option<StreamId>,
     geometry: GeometryId,
 
@@ -111,10 +112,10 @@ impl MsaaStrokeRenderer {
     ) -> Self {
         MsaaStrokeRenderer {
             renderer_id,
-            path_data: Vec::new(),
+            path_data: FrameVec::new_in(FrameAllocator::fallback()),
             tolerance: 0.25,
 
-            draws: Vec::new(),
+            draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(renderer_id),
             instances: None,
             geometry,
@@ -193,6 +194,8 @@ impl MsaaStrokeRenderer {
             return;
         }
 
+        self.path_data = FrameVec::new_in(ctx.allocator.clone());
+        self.draws = FrameVec::new_in(ctx.allocator.clone());
         let transforms = &ctx.transforms;
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
@@ -334,6 +337,12 @@ impl core::Renderer for MsaaStrokeRenderer {
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
         self.upload(ctx.shaders, ctx.wgpu.device, ctx.wgpu.queue)
+    }
+
+    fn end_frame(&mut self) {
+        let allocator = FrameAllocator::fallback();
+        self.path_data = FrameVec::new_in(allocator.clone());
+        self.draws = FrameVec::new_in(allocator);
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
