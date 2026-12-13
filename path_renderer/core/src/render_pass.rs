@@ -1,6 +1,7 @@
 use wgpu_profiler::GpuProfiler;
 
 use crate::allocator::frame::FrameAllocator;
+use crate::allocator::frame::FrameVec;
 use crate::batching::{BatchId, BatchStore, Batcher, ScissorRect};
 use crate::render_task::{RenderTaskAdress, RenderTask};
 use crate::resources::GpuResources;
@@ -229,7 +230,7 @@ impl RenderPassBuilder {
     }
 
     pub fn end(&mut self) -> BuiltRenderPass {
-        let mut batches = Vec::new();
+        let mut batches = FrameVec::new_in(self.batch_store.allocator());
         self.batcher.finish(&mut batches);
 
         BuiltRenderPass {
@@ -283,7 +284,7 @@ pub enum PassKind {
 }
 
 pub struct BuiltRenderPass {
-    pub(crate) batches: Vec<BatchId>,
+    pub(crate) batches: FrameVec<BatchId>,
     pub(crate) batch_store: BatchStore,
     pub(crate) config: RenderPassConfig,
     pub(crate) size: SurfaceIntSize,
@@ -294,7 +295,7 @@ pub struct BuiltRenderPass {
 impl BuiltRenderPass {
     pub fn with_fallback_allocator() -> Self {
         BuiltRenderPass {
-            batches: Vec::new(),
+            batches: FrameVec::new_in(FrameAllocator::fallback()),
             batch_store: BatchStore::new(FrameAllocator::fallback()),
             config: RenderPassConfig::default(),
             size: SurfaceIntSize::new(0, 0),

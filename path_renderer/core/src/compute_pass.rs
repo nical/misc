@@ -1,6 +1,6 @@
 use crate::units::*;
 use crate::render_pass::{BuiltRenderPass, RenderPassConfig, RenderPassIo, PassKind};
-use crate::allocator::frame::FrameAllocator;
+use crate::allocator::frame::{FrameAllocator, FrameVec};
 use crate::batching::{BatchStore, ComputeBatcher};
 
 
@@ -39,7 +39,7 @@ impl ComputePassBuilder {
     }
 
     pub fn end(&mut self) -> BuiltRenderPass {
-        let mut batches = Vec::new();
+        let mut batches = FrameVec::new_in(self.batch_store.allocator());
         self.batcher.finish(&mut batches);
 
         BuiltRenderPass {

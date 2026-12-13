@@ -433,7 +433,7 @@ impl Batcher {
         or_add_index
     }
 
-    pub fn set_render_pass(&mut self, pass_idx: SurfaceIndex, batches: &mut Vec<BatchId>) {
+    pub fn set_render_pass(&mut self, pass_idx: SurfaceIndex, batches: &mut FrameVec<BatchId>) {
         self.flush_batches(batches);
 
         self.ordered.set_render_pass(pass_idx);
@@ -455,7 +455,7 @@ impl Batcher {
         self.may_need_scissor = self.view.bounds.to_i32() != self.view.target_rect;
     }
 
-    pub fn finish(&mut self, batches: &mut Vec<BatchId>) {
+    pub fn finish(&mut self, batches: &mut FrameVec<BatchId>) {
         self.flush_batches(batches);
     }
 
@@ -482,7 +482,7 @@ impl Batcher {
         }
     }
 
-    fn flush_batches(&mut self, batches: &mut Vec<BatchId>) {
+    fn flush_batches(&mut self, batches: &mut FrameVec<BatchId>) {
         let count = self.order_independent.batches.len() + self.ordered.batches.len();
         batches.reserve(count);
 
@@ -695,6 +695,10 @@ impl BatchStore {
 
     pub fn clear(&mut self) {
         self.lists.clear();
+    }
+
+    pub fn allocator(&self) -> FrameAllocator {
+        self.allocator.clone()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -998,7 +1002,7 @@ impl ComputeBatcher {
         });
     }
 
-    pub fn finish(&mut self, batches: &mut Vec<BatchId>) {
+    pub fn finish(&mut self, batches: &mut FrameVec<BatchId>) {
         batches.extend_from_slice(&self.batches);
         self.batches.clear();
     }

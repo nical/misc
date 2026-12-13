@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::allocator::ChunkPool;
-use crate::allocator::frame::{FrameAllocator, FrameAllocatorStorage, WorkerAllocators};
+use crate::allocator::frame::{FrameAllocator, FrameAllocatorStorage, FrameVec, WorkerAllocators};
 use crate::gpu::{GpuBuffer, GpuStreams, StagingBufferPool, UploadStats};
 use crate::compute_request::ComputeRequests;
 use crate::render_pass::{encode_compute_commands, BuiltRenderPass, PassEncoderContext};
@@ -128,7 +128,7 @@ impl Instance {
                 .instances
                 .begin_frame(self.staging_buffers.clone()),
             transforms: Transforms::new_in(bump_allocator.allocator()),
-            passes: Passes::new(),
+            passes: Passes::new_in(bump_allocator.allocator()),
             bump_allocator,
             resources: FrameResources::new(num_namespaces),
             allocators,
@@ -548,17 +548,21 @@ enum PassId {
 }
 
 pub struct Passes {
-    render_passes: Vec<BuiltRenderPass>,
-    transfer_passes: Vec<Transfer>,
-    ordered_passes: Vec<PassId>,
+    render_passes: FrameVec<BuiltRenderPass>,
+    transfer_passes: FrameVec<Transfer>,
+    ordered_passes: FrameVec<PassId>,
 }
 
 impl Passes {
     pub fn new() -> Self {
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
         Passes {
-            render_passes: Vec::with_capacity(32),
-            transfer_passes: Vec::new(),
-            ordered_passes: Vec::with_capacity(32),
+            render_passes: FrameVec::with_capacity_in(32, allocator.clone()),
+            transfer_passes: FrameVec::new_in(allocator.clone()),
+            ordered_passes: FrameVec::with_capacity_in(32, allocator),
         }
     }
 
