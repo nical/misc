@@ -1,5 +1,6 @@
 use crate::path_scanner::PathScanner;
 use crate::resources::Instance;
+use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::geom::{CubicBezierSegment, QuadraticBezierSegment};
 use core::gpu::{GpuBufferAddress, GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, TransferOps, UploadStats};
@@ -47,7 +48,7 @@ pub struct VgerRenderer {
     band_curves: Vec<[f32; 2]>,
 
     pub(crate) curve_store: GpuBufferResources,
-    pub(crate) curve_transfer_ops: Vec<TransferOps>,
+    pub(crate) curve_transfer_ops: FrameVec<TransferOps>,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) bind_group_layout: BindGroupLayoutId,
     curve_epoch: u32,
@@ -70,7 +71,7 @@ impl VgerRenderer {
             scanner: PathScanner::new(),
             band_curves: Vec::new(),
             curve_store,
-            curve_transfer_ops: Vec::new(),
+            curve_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
             bind_group,
             bind_group_layout,
             curve_epoch,
@@ -274,6 +275,7 @@ impl core::Renderer for VgerRenderer {
             return;
         }
 
+        self.curve_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
         let stream = worker_data.instances.next_stream_id();
@@ -314,12 +316,16 @@ impl core::Renderer for VgerRenderer {
         let has_curve_data = curve_writer.pushed_bytes() > 0;
         drop(curve_writer);
         if has_curve_data {
-            self.curve_transfer_ops = vec![curve_store.finish()];
+            self.curve_transfer_ops.push(curve_store.finish());
         }
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
         self.upload(ctx)
+    }
+
+    fn end_frame(&mut self) {
+        self.curve_transfer_ops = FrameVec::new_in(FrameAllocator::fallback());
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(
