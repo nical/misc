@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use bitflags::bitflags;
 use lyon::geom::euclid::Transform2D;
 
+use crate::allocator::frame::{FrameAllocator, FrameVec};
 use crate::units::*;
 use crate::gpu::{GpuBufferAddress, GpuBufferWriter};
 
@@ -162,11 +163,20 @@ fn gpu_handle_to_u32(addr: GpuTransformAddress) -> u32 {
 }
 
 pub struct Transforms {
-    transforms: Vec<Transform>,
+    transforms: FrameVec<Transform>,
 }
+
+// `Transforms` is only ever mutated while it is exclusively borrowed. Its
+// shared API reads the transforms slice and never touches the frame allocator
+// handle stored inside the `FrameVec`.
+unsafe impl Sync for Transforms {}
 
 impl Transforms {
     pub fn new() -> Self {
+        Self::new_in(FrameAllocator::fallback())
+    }
+
+    pub fn new_in(allocator: FrameAllocator) -> Self {
         let root = Transform {
             transform: LocalToSurfaceTransform::identity(),
             id: TransformId(0),
@@ -174,9 +184,10 @@ impl Transforms {
             gpu_handle: AtomicU32::new(gpu_handle_to_u32(GpuTransformAddress::NONE)),
         };
 
-        Transforms {
-            transforms: vec![root],
-        }
+        let mut transforms = FrameVec::with_capacity_in(16, allocator);
+        transforms.push(root);
+
+        Transforms { transforms }
     }
 
     pub fn add(&mut self, transform: &LocalToSurfaceTransform) -> TransformId {
@@ -213,7 +224,7 @@ impl Transforms {
     }
 
     pub fn clear(&mut self) {
-        self.transforms.shrink_to(1);
+        self.transforms.truncate(1);
     }
 }
 

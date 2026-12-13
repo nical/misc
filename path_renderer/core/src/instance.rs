@@ -99,6 +99,8 @@ impl Instance {
             allocators.push(WorkerAllocators::new(self.chunks.clone()));
         }
 
+        let bump_allocator = FrameAllocatorStorage::new(self.chunks.clone());
+
         Frame {
             f32_buffer: self
                 .resources
@@ -125,9 +127,9 @@ impl Instance {
                 .common
                 .instances
                 .begin_frame(self.staging_buffers.clone()),
-            transforms: Transforms::new(),
+            transforms: Transforms::new_in(bump_allocator.allocator()),
             passes: Passes::new(),
-            bump_allocator: FrameAllocatorStorage::new(self.chunks.clone()),
+            bump_allocator,
             resources: FrameResources::new(num_namespaces),
             allocators,
             index,
