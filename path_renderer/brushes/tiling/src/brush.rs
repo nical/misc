@@ -1,11 +1,10 @@
-use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle, BatchId, BatchIndex, BatchStore};
 use core::compute_request::{ComputeRequest, RenderPassIndex};
 use core::render_pass::{BuiltRenderPass, PassKind, RenderCommandId, RenderCommands, RenderPassConfig, RenderPassContext, BrushId, ZIndex};
 use core::shading::{
     GeometryId, BlendMode, PrepareRenderPipelines, RenderPipelineIndex, RenderPipelineKey,
 };
-use core::gpu::{GpuBuffer, GpuBufferWriter, StreamId, TransferOps, UploadStats};
+use core::gpu::{GpuBuffer, GpuBufferWriter, StreamId, UploadStats};
 use core::pattern::BuiltPattern;
 use core::shape::FilledPath;
 use core::render_task::RenderTask;
@@ -80,9 +79,6 @@ pub struct TileBrush {
     pub(crate) batches: BatchHandle<Fill, BatchInfo, PassData>,
     pub(crate) geometry: GeometryId,
 
-    pub path_transfer_ops: FrameVec<TransferOps>,
-    pub edge_transfer_ops: FrameVec<TransferOps>,
-
     pub(crate) resources: TileGpuResources,
     pub parallel: bool,
 
@@ -101,8 +97,6 @@ pub struct TileBrush {
 
 impl TileBrush {
     pub fn begin_frame(&mut self) {
-        self.path_transfer_ops.clear();
-        self.edge_transfer_ops.clear();
         if let Some(compute) = &mut self.compute {
             compute.begin_frame();
         }
@@ -199,8 +193,6 @@ impl TileBrush {
     /// The dispatches produce the instances of all of the frame's tiling
     /// batches, so they are requested before the first pass that draws one.
     fn prepare_compute(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
-        self.path_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
-        self.edge_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let mut path_store = self.resources.paths.begin_frame(ctx.staging_buffers.clone());
 
         let mut compute = self.compute.take().unwrap();
@@ -230,9 +222,6 @@ impl TileBrush {
             ctx.compute.request(ComputeRequest::new(command).before(pass));
         }
 
-        self.path_transfer_ops.clear();
-        self.edge_transfer_ops.clear();
-
         if self.parallel && ctx.workers.num_workers() > 1 {
             self.bin_compute_parallel(ctx, &batch_ids, passes, &path_store, &mut compute);
         } else {
@@ -257,7 +246,7 @@ impl TileBrush {
         }
 
         self.compute = Some(compute);
-        self.path_transfer_ops.push(path_store.finish());
+        path_store.finish(&mut self.resources.paths);
     }
 
     fn bin_compute_parallel(
@@ -348,7 +337,7 @@ impl TileBrush {
         outputs.append(&mut scratch);
         self.compute_chunks = outputs;
         for mut worker in worker_data {
-            self.path_transfer_ops.push(worker.paths.finish());
+            worker.paths.finish(&mut self.resources.paths);
             self.compute_tilers.push(worker.tiler);
         }
     }
@@ -440,8 +429,6 @@ impl TileBrush {
             return;
         }
 
-        self.path_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
-        self.edge_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let transforms = &ctx.transforms;
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
@@ -514,13 +501,11 @@ impl TileBrush {
         self.occlusion_scratch = std::mem::replace(&mut tiles.occlusion, OcclusionBuffer::disabled());
         std::mem::drop(tiles);
 
-        self.edge_transfer_ops.push(edge_store.finish());
-        self.path_transfer_ops.push(path_store.finish());
+        edge_store.finish(&mut self.resources.edges);
+        path_store.finish(&mut self.resources.paths);
     }
 
     pub fn prepare_parallel(&mut self, prep_ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
-        self.path_transfer_ops = FrameVec::new_in(prep_ctx.allocator.clone());
-        self.edge_transfer_ops = FrameVec::new_in(prep_ctx.allocator.clone());
         struct WorkerData {
             tiler: Tiler,
             edges: GpuBuffer,
@@ -632,11 +617,9 @@ impl TileBrush {
             } // unsafe
         }
 
-        self.edge_transfer_ops.clear();
-        self.path_transfer_ops.clear();
         for worker in &mut worker_data {
-            self.edge_transfer_ops.push(worker.edges.finish());
-            self.path_transfer_ops.push(worker.paths.finish());
+            worker.edges.finish(&mut self.resources.edges);
+            worker.paths.finish(&mut self.resources.paths);
         }
     }
 
@@ -770,21 +753,22 @@ impl TileBrush {
 
     fn upload_impl(&mut self, ctx: &mut UploadContext, compute_upload_ms: &mut f64) -> UploadStats {
         let mut stats = UploadStats::default();
-        if self.path_transfer_ops.is_empty() && self.edge_transfer_ops.is_empty() {
+        if !self.resources.paths.needs_upload()
+            && !self.resources.edges.needs_upload()
+            && self.compute.as_ref().map_or(true, |c| c.input.is_empty())
+        {
             return stats;
         }
 
         let staging_buffers = ctx.resources.common.staging_buffers.lock().unwrap();
 
         stats += self.resources.paths.upload(
-            &self.path_transfer_ops,
             &*staging_buffers,
             ctx.wgpu.device,
             ctx.wgpu.encoder
         );
 
         stats += self.resources.edges.upload(
-            &self.edge_transfer_ops,
             &*staging_buffers,
             ctx.wgpu.device,
             ctx.wgpu.encoder
@@ -874,12 +858,6 @@ impl core::Brush for TileBrush {
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
         self.upload(ctx)
-    }
-
-    fn end_frame(&mut self) {
-        let allocator = FrameAllocator::fallback();
-        self.path_transfer_ops = FrameVec::new_in(allocator.clone());
-        self.edge_transfer_ops = FrameVec::new_in(allocator);
     }
 
     fn compute<'pass, 'resources: 'pass, 'tmp>(

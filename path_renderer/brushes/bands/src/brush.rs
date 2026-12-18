@@ -2,7 +2,7 @@ use crate::resources::Instance;
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::geom::{CubicBezierSegment, QuadraticBezierSegment};
-use core::gpu::{GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, TransferOps, UploadStats};
+use core::gpu::{GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, UploadStats};
 use core::path::{FillRule, PathEvent};
 use core::pattern::BuiltPattern;
 use core::render_pass::{
@@ -240,8 +240,6 @@ pub struct BandsBrush {
 
     pub(crate) curve_store: GpuBufferResources,
     pub(crate) index_store: GpuBufferResources,
-    pub(crate) curve_transfer_ops: FrameVec<TransferOps>,
-    pub(crate) index_transfer_ops: FrameVec<TransferOps>,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) bind_group_layout: BindGroupLayoutId,
     curve_epoch: u32,
@@ -266,8 +264,6 @@ impl BandsBrush {
             builder: BandsBuilder::new(),
             curve_store,
             index_store,
-            curve_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
-            index_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
             bind_group,
             bind_group_layout,
             curve_epoch,
@@ -276,8 +272,6 @@ impl BandsBrush {
     }
 
     pub fn begin_frame(&mut self) {
-        self.curve_transfer_ops.clear();
-        self.index_transfer_ops.clear();
         self.builder.begin_frame();
     }
 
@@ -383,21 +377,19 @@ impl BandsBrush {
     }
 
     pub fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
-        if self.curve_transfer_ops.is_empty() {
+        if !self.curve_store.needs_upload() && !self.index_store.needs_upload() {
             return UploadStats::default();
         }
 
         let staging_buffers = ctx.resources.common.staging_buffers.lock().unwrap();
 
         let mut stats = self.curve_store.upload(
-            &self.curve_transfer_ops,
             &*staging_buffers,
             ctx.wgpu.device,
             ctx.wgpu.encoder,
         );
 
         stats = stats + self.index_store.upload(
-            &self.index_transfer_ops,
             &*staging_buffers,
             ctx.wgpu.device,
             ctx.wgpu.encoder,
@@ -432,8 +424,6 @@ impl core::Brush for BandsBrush {
         }
 
         self.builder.begin_frame_in(ctx.allocator.clone());
-        self.curve_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
-        self.index_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
         let stream = worker_data.instances.next_stream_id();
@@ -482,13 +472,10 @@ impl core::Brush for BandsBrush {
             }
         }
 
-        let has_curve_data = curve_writer.pushed_bytes() > 0;
         drop(curve_writer);
         drop(index_writer);
-        if has_curve_data {
-            self.curve_transfer_ops.push(curve_store.finish());
-            self.index_transfer_ops.push(index_store.finish());
-        }
+        curve_store.finish(&mut self.curve_store);
+        index_store.finish(&mut self.index_store);
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
@@ -496,9 +483,6 @@ impl core::Brush for BandsBrush {
     }
 
     fn end_frame(&mut self) {
-        let allocator = FrameAllocator::fallback();
-        self.curve_transfer_ops = FrameVec::new_in(allocator.clone());
-        self.index_transfer_ops = FrameVec::new_in(allocator);
         self.builder.end_frame();
     }
 

@@ -76,7 +76,7 @@ fn main() {
     let checkers = CheckerboardRenderer::register(&mut shaders);
 
     let staging = Arc::new(Mutex::new(StagingBufferPool::new_cpu_only(64 * 1024)));
-    let f32_resources = GpuBufferResources::new(&GpuBufferDescriptor::rgba32_float_texture(
+    let mut f32_resources = GpuBufferResources::new(&GpuBufferDescriptor::rgba32_float_texture(
         "batching_bench::f32",
     ));
     let f32_store = f32_resources.begin_frame(staging);

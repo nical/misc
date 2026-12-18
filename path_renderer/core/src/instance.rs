@@ -193,16 +193,13 @@ impl Instance {
 
         let mut compute_schedule = compute_requests.schedule(frame.passes.render_passes.len());
 
-        let mut f32_buffer_ops = Vec::with_capacity(worker_data.len());
-        let mut u32_buffer_ops = Vec::with_capacity(worker_data.len());
-        let mut vtx_ops = Vec::with_capacity(worker_data.len());
         let mut idx_ops = Vec::with_capacity(worker_data.len());
         let mut inst_ops = Vec::with_capacity(worker_data.len());
         let mut pipeline_changes = Vec::with_capacity(worker_data.len());
         for mut wd in worker_data {
-            f32_buffer_ops.push(wd.f32_buffer.finish());
-            u32_buffer_ops.push(wd.u32_buffer.finish());
-            vtx_ops.push(wd.vertices.finish());
+            wd.f32_buffer.finish(&mut self.resources.common.f32_buffer);
+            wd.u32_buffer.finish(&mut self.resources.common.u32_buffer);
+            wd.vertices.finish(&mut self.resources.common.vertices);
             idx_ops.push(wd.indices.finish());
             inst_ops.push(wd.instances.finish());
             pipeline_changes.push(wd.pipelines.finish());
@@ -231,19 +228,16 @@ impl Instance {
         {
             let staging_buffers = self.staging_buffers.lock().unwrap();
             upload_stats += self.resources.common.f32_buffer.upload(
-                &f32_buffer_ops,
                 &staging_buffers,
                 &self.device,
                 encoder,
             );
             upload_stats += self.resources.common.u32_buffer.upload(
-                &u32_buffer_ops,
                 &staging_buffers,
                 &self.device,
                 encoder,
             );
             upload_stats += self.resources.common.vertices.upload(
-                &vtx_ops,
                 &staging_buffers,
                 &self.device,
                 encoder,

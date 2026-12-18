@@ -1,9 +1,8 @@
 use crate::path_scanner::PathScanner;
 use crate::resources::Instance;
-use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::geom::{CubicBezierSegment, QuadraticBezierSegment};
-use core::gpu::{GpuBufferAddress, GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, TransferOps, UploadStats};
+use core::gpu::{GpuBufferAddress, GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, UploadStats};
 use core::path::{FillRule, PathEvent};
 use core::pattern::BuiltPattern;
 use core::render_pass::{
@@ -52,7 +51,6 @@ pub struct VgerBrush {
     band_curves: Vec<[f32; 2]>,
 
     pub(crate) curve_store: GpuBufferResources,
-    pub(crate) curve_transfer_ops: FrameVec<TransferOps>,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) bind_group_layout: BindGroupLayoutId,
     curve_epoch: u32,
@@ -74,16 +72,13 @@ impl VgerBrush {
             scanner: PathScanner::new(),
             band_curves: Vec::new(),
             curve_store,
-            curve_transfer_ops: FrameVec::new_in(FrameAllocator::fallback()),
             bind_group,
             bind_group_layout,
             curve_epoch,
         }
     }
 
-    pub fn begin_frame(&mut self) {
-        self.curve_transfer_ops.clear();
-    }
+    pub fn begin_frame(&mut self) {}
 
     pub fn supports_surface(&self, _surface: RenderPassConfig) -> bool {
         true
@@ -242,14 +237,13 @@ impl VgerBrush {
     }
 
     pub fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
-        if self.curve_transfer_ops.is_empty() {
+        if !self.curve_store.needs_upload() {
             return UploadStats::default();
         }
 
         let staging_buffers = ctx.resources.common.staging_buffers.lock().unwrap();
 
         let stats = self.curve_store.upload(
-            &self.curve_transfer_ops,
             &*staging_buffers,
             ctx.wgpu.device,
             ctx.wgpu.encoder,
@@ -279,7 +273,6 @@ impl core::Brush for VgerBrush {
             return;
         }
 
-        self.curve_transfer_ops = FrameVec::new_in(ctx.allocator.clone());
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
         let stream = worker_data.instances.next_stream_id();
@@ -320,19 +313,12 @@ impl core::Brush for VgerBrush {
             }
         }
 
-        let has_curve_data = curve_writer.pushed_bytes() > 0;
         drop(curve_writer);
-        if has_curve_data {
-            self.curve_transfer_ops.push(curve_store.finish());
-        }
+        curve_store.finish(&mut self.curve_store);
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
         self.upload(ctx)
-    }
-
-    fn end_frame(&mut self) {
-        self.curve_transfer_ops = FrameVec::new_in(FrameAllocator::fallback());
     }
 
     fn render<'pass, 'resources: 'pass, 'tmp>(

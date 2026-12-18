@@ -752,7 +752,7 @@ mod tests {
 
     fn gpu_buffer() -> GpuBuffer {
         let staging_buffers = Arc::new(Mutex::new(StagingBufferPool::new_cpu_only(16 * 1024)));
-        let buffer_resource = GpuBufferResources::new(&GpuBufferDescriptor::rgba32_float_texture("test"));
+        let mut buffer_resource = GpuBufferResources::new(&GpuBufferDescriptor::rgba32_float_texture("test"));
         buffer_resource.begin_frame(staging_buffers)
     }
 

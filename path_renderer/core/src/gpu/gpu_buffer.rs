@@ -102,14 +102,6 @@ struct TransferOp {
     dst_offset: u32,
 }
 
-pub struct TransferOps {
-    ops: Vec<TransferOp>,
-}
-
-impl TransferOps {
-    pub fn len(&self) -> usize { self.ops.len() }
-}
-
 pub enum GpuBufferDescriptor {
     Texture {
         format: wgpu::TextureFormat,
@@ -163,6 +155,7 @@ pub struct GpuBufferResources {
     label: Option<&'static str>,
 
     next_gpu_offset: Arc<AtomicU32>,
+    ops: Vec<TransferOp>,
 }
 
 enum Storage {
@@ -233,6 +226,7 @@ impl GpuBufferResources {
             epoch: 0,
             label,
             next_gpu_offset: Arc::new(AtomicU32::new(0)),
+            ops: Vec::new(),
         }
     }
 
@@ -254,6 +248,7 @@ impl GpuBufferResources {
             epoch: 0,
             label,
             next_gpu_offset: Arc::new(AtomicU32::new(0)),
+            ops: Vec::new(),
         }
     }
 
@@ -322,9 +317,10 @@ impl GpuBufferResources {
         }
     }
 
-    pub fn begin_frame(&self, staging_buffers: Arc<Mutex<StagingBufferPool>>) -> GpuBuffer {
+    pub fn begin_frame(&mut self, staging_buffers: Arc<Mutex<StagingBufferPool>>) -> GpuBuffer {
         debug_assert!(Arc::strong_count(&self.next_gpu_offset) == 1);
         self.next_gpu_offset.store(0, Ordering::Release);
+        self.ops.clear();
 
         GpuBuffer {
             chunk_size: self.chunk_size,
@@ -337,7 +333,6 @@ impl GpuBufferResources {
 
     pub fn upload(
         &mut self,
-        transfer_ops: &[TransferOps],
         staging_buffers: &StagingBufferPool,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -345,6 +340,7 @@ impl GpuBufferResources {
         let mut stats = UploadStats::default();
         let total_size_bytes = self.next_gpu_offset.load(Ordering::Acquire);
         if total_size_bytes == 0 {
+            self.ops.clear();
             return stats;
         }
 
@@ -393,39 +389,37 @@ impl GpuBufferResources {
                 }
 
                 let texture = handle.as_ref().unwrap();
-                for ops in transfer_ops {
-                    for op in &ops.ops {
-                        stats.copy_ops += 1;
-                        stats.bytes += op.size as u64;
-                        let staging_buffer = staging_buffers.get_handle(op.staging_id);
-                        let first_row = op.dst_offset / bytes_per_row;
-                        let num_rows = op.size / bytes_per_row + (op.size % bytes_per_row).min(1);
-                        encoder.copy_buffer_to_texture(
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: staging_buffer,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset: op.staging_offset.0 as u64,
-                                    bytes_per_row: Some(bytes_per_row),
-                                    rows_per_image: Some(num_rows),
-                                },
+                for op in &self.ops {
+                    stats.copy_ops += 1;
+                    stats.bytes += op.size as u64;
+                    let staging_buffer = staging_buffers.get_handle(op.staging_id);
+                    let first_row = op.dst_offset / bytes_per_row;
+                    let num_rows = op.size / bytes_per_row + (op.size % bytes_per_row).min(1);
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: staging_buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: op.staging_offset.0 as u64,
+                                bytes_per_row: Some(bytes_per_row),
+                                rows_per_image: Some(num_rows),
                             },
-                            wgpu::TexelCopyTextureInfo {
-                                texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: first_row,
-                                    z: 0,
-                                },
-                                aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: first_row,
+                                z: 0,
                             },
-                            wgpu::Extent3d {
-                                width: *width,
-                                height: num_rows,
-                                depth_or_array_layers: 1,
-                            },
-                        )
-                    }
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: *width,
+                            height: num_rows,
+                            depth_or_array_layers: 1,
+                        },
+                    )
                 }
             }
             Storage::Buffer {
@@ -449,24 +443,27 @@ impl GpuBufferResources {
                 }
 
                 let dst = handle.as_ref().unwrap();
-                for ops in transfer_ops {
-                    for op in &ops.ops {
-                        stats.copy_ops += 1;
-                        stats.bytes += op.size as u64;
-                        let staging_buffer = staging_buffers.get_handle(op.staging_id);
-                        encoder.copy_buffer_to_buffer(
-                            staging_buffer,
-                            op.staging_offset.0 as u64,
-                            dst,
-                            op.dst_offset as u64,
-                            op.size as u64,
-                        );
-                    }
+                for op in &self.ops {
+                    stats.copy_ops += 1;
+                    stats.bytes += op.size as u64;
+                    let staging_buffer = staging_buffers.get_handle(op.staging_id);
+                    encoder.copy_buffer_to_buffer(
+                        staging_buffer,
+                        op.staging_offset.0 as u64,
+                        dst,
+                        op.dst_offset as u64,
+                        op.size as u64,
+                    );
                 }
             }
         }
 
+        self.ops.clear();
         stats
+    }
+
+    pub fn needs_upload(&self) -> bool {
+        !self.ops.is_empty()
     }
 
     /// The epoch changes when the texture is reallocated.
@@ -589,13 +586,11 @@ impl GpuBuffer {
         }
     }
 
-    // TODO: This easy to forget and it is cumbersome to pass around
-    // the transfer ops. It would be better to make at least the passing
-    // of tranfer ops more automatic/hidden.
-    pub fn finish(&mut self) -> TransferOps {
-        TransferOps {
-            ops: std::mem::take(&mut self.ops.borrow_mut()),
-        }
+    /// Move this writer's transfer ops into the destination resource.
+    pub fn finish(&mut self, resource: &mut GpuBufferResources) {
+        debug_assert!(Arc::ptr_eq(&self.next_gpu_offset, &resource.next_gpu_offset));
+        let mut ops = self.ops.borrow_mut();
+        resource.ops.append(&mut ops);
     }
 }
 
@@ -845,7 +840,7 @@ impl<'l> Clone for GpuBufferWriter<'l> {
 fn gpu_buffer_simple() {
     let staging_buffers = Arc::new(Mutex::new(StagingBufferPool::new_cpu_only(1024 * 32)));
 
-    let resource = GpuBufferResources::new(&GpuBufferDescriptor::Texture {
+    let mut resource = GpuBufferResources::new(&GpuBufferDescriptor::Texture {
         format: wgpu::TextureFormat::Rgba8Unorm,
         width: 128,
         label: Some("gpu buffer"),

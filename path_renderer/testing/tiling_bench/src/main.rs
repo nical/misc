@@ -110,13 +110,13 @@ fn run_svg(filename: &str, options: &Options) {
 
     println!("{filename}: {} paths, viewport {width}x{height}, tolerance {}, occlusion {}", scene.len(), options.tolerance, options.occlusion);
 
-    let paths_store = GpuBufferResources::new(&GpuBufferDescriptor::Texture {
+    let mut paths_store = GpuBufferResources::new(&GpuBufferDescriptor::Texture {
         format: wgpu::TextureFormat::Rgba32Uint,
         width: 2048,
         label: Some("tiling::paths"),
         alignment: 32,
     });
-    let edges_store = GpuBufferResources::new(&GpuBufferDescriptor::rgba8_unorm_texture("tiling::edges"));
+    let mut edges_store = GpuBufferResources::new(&GpuBufferDescriptor::rgba8_unorm_texture("tiling::edges"));
     let instances_store = GpuStreamsResources::new(&GpuStreamsDescritptor {
         usages: wgpu::BufferUsages::VERTEX,
         buffer_size: 1024 * 96,
@@ -197,7 +197,7 @@ fn run_svg(filename: &str, options: &Options) {
     report(&frame_times, &stats);
 
     if options.top_paths > 0 {
-        report_top_paths(&scene, &transform, viewport, options, &paths_store, &edges_store, &instances_store, &mut tiler);
+        report_top_paths(&scene, &transform, viewport, options, &mut paths_store, &mut edges_store, &instances_store, &mut tiler);
     }
 }
 
@@ -249,8 +249,8 @@ fn report_top_paths(
     transform: &Transform,
     viewport: SurfaceIntRect,
     options: &Options,
-    paths_store: &GpuBufferResources,
-    edges_store: &GpuBufferResources,
+    paths_store: &mut GpuBufferResources,
+    edges_store: &mut GpuBufferResources,
     instances_store: &GpuStreamsResources,
     tiler: &mut Tiler,
 ) {
