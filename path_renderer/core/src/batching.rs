@@ -535,19 +535,33 @@ impl <'l, T, I> BatchRef<'l, T, I> {
 }
 
 /// A helper class for storing batches in a brush.
-pub struct BatchList<T, I> {
+pub struct BatchList<T, I, C = ()> {
     batches: FrameVec<(FrameVec<T>, RenderPassConfig, I)>,
     brush: BrushId,
     allocator: FrameAllocator,
+    /// Brush-specific data shared by all batches of the list in this pass.
+    pass_data: C,
 }
 
-impl<T, I> BatchList<T, I> {
-    pub fn new(brush: BrushId, allocator: FrameAllocator) -> Self {
+impl<T, I, C> BatchList<T, I, C> {
+    pub fn new(brush: BrushId, allocator: FrameAllocator) -> Self
+    where
+        C: Default,
+    {
         BatchList {
             batches: FrameVec::new_in(allocator.clone()),
             brush,
             allocator,
+            pass_data: C::default(),
         }
+    }
+
+    pub fn pass_data(&self) -> &C {
+        &self.pass_data
+    }
+
+    pub fn pass_data_mut(&mut self) -> &mut C {
+        &mut self.pass_data
     }
 
     pub fn add(
@@ -680,15 +694,23 @@ impl<T, I> BatchList<T, I> {
         self.batches.len()
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self)
+    where
+        C: Default,
+    {
         self.batches.clear();
+        self.pass_data = C::default();
     }
 
-    pub fn take(&mut self) -> Self {
+    pub fn take(&mut self) -> Self
+    where
+        C: Default,
+    {
         BatchList {
             batches: std::mem::replace(&mut self.batches, FrameVec::new_in(self.allocator.clone())),
             brush: self.brush,
             allocator: self.allocator.clone(),
+            pass_data: std::mem::take(&mut self.pass_data),
         }
     }
 }
@@ -723,10 +745,11 @@ impl BatchStore {
         self.lists.iter().all(|list| list.is_none())
     }
 
-    fn get_or_create<T, I>(&mut self, brush: BrushId) -> &mut BatchList<T, I>
+    fn get_or_create<T, I, C>(&mut self, brush: BrushId) -> &mut BatchList<T, I, C>
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: Default + 'static + Send,
     {
         let index = brush as usize;
         if self.lists.len() <= index {
@@ -737,7 +760,7 @@ impl BatchStore {
         if slot.is_none() {
             let allocator = self.allocator.clone();
             let list = FrameBox::new_in(
-                BatchList::<T, I>::new(brush, allocator.clone()),
+                BatchList::<T, I, C>::new(brush, allocator.clone()),
                 allocator,
             );
             let list: FrameBox<dyn Any + Send> = list;
@@ -746,30 +769,32 @@ impl BatchStore {
 
         slot.as_mut()
             .unwrap()
-            .downcast_mut::<BatchList<T, I>>()
+            .downcast_mut::<BatchList<T, I, C>>()
             .expect("batch list type mismatch")
     }
 
-    pub fn get<T, I>(&self, brush: BrushId) -> Option<&BatchList<T, I>>
+    pub fn get<T, I, C>(&self, brush: BrushId) -> Option<&BatchList<T, I, C>>
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         self.lists
             .get(brush as usize)?
             .as_ref()?
-            .downcast_ref::<BatchList<T, I>>()
+            .downcast_ref::<BatchList<T, I, C>>()
     }
 
-    pub fn get_mut<T, I>(&mut self, brush: BrushId) -> Option<&mut BatchList<T, I>>
+    pub fn get_mut<T, I, C>(&mut self, brush: BrushId) -> Option<&mut BatchList<T, I, C>>
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         self.lists
             .get_mut(brush as usize)?
             .as_mut()?
-            .downcast_mut::<BatchList<T, I>>()
+            .downcast_mut::<BatchList<T, I, C>>()
     }
 }
 
@@ -783,20 +808,20 @@ impl Default for BatchStore {
 ///
 /// The handle is copied into every render pass builder; the actual list lives
 /// in the pass's store.
-pub struct BatchHandle<T, I> {
+pub struct BatchHandle<T, I, C = ()> {
     brush: BrushId,
-    _marker: PhantomData<fn() -> (T, I)>,
+    _marker: PhantomData<fn() -> (T, I, C)>,
 }
 
-impl<T, I> Copy for BatchHandle<T, I> {}
+impl<T, I, C> Copy for BatchHandle<T, I, C> {}
 
-impl<T, I> Clone for BatchHandle<T, I> {
+impl<T, I, C> Clone for BatchHandle<T, I, C> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, I> BatchHandle<T, I> {
+impl<T, I, C> BatchHandle<T, I, C> {
     pub const fn new(brush: BrushId) -> Self {
         BatchHandle {
             brush,
@@ -820,10 +845,11 @@ impl<T, I> BatchHandle<T, I> {
     ) where
         T: 'static + Send,
         I: 'static + Send,
+        C: Default + 'static + Send,
     {
         let RenderPassContext { batcher, batch_store, config, .. } = ctx;
         batch_store
-            .get_or_create(self.brush)
+            .get_or_create::<T, I, C>(self.brush)
             .add(batcher, *config, batch_key, aabb, flags, or_add, then);
     }
 
@@ -837,10 +863,11 @@ impl<T, I> BatchHandle<T, I> {
     ) where
         T: 'static + Send,
         I: 'static + Send,
+        C: Default + 'static + Send,
     {
         let ComputePassContext { batcher, batch_store } = ctx;
         batch_store
-            .get_or_create(self.brush)
+            .get_or_create::<T, I, C>(self.brush)
             .add_compute(batcher, batch_key, or_add, then);
     }
 
@@ -853,9 +880,10 @@ impl<T, I> BatchHandle<T, I> {
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         store
-            .get::<T, I>(self.brush)
+            .get::<T, I, C>(self.brush)
             .expect("batch list is missing from the pass")
             .get(index)
     }
@@ -869,9 +897,10 @@ impl<T, I> BatchHandle<T, I> {
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         store
-            .get_mut::<T, I>(self.brush)
+            .get_mut::<T, I, C>(self.brush)
             .expect("batch list is missing from the pass")
             .get_mut(index)
     }
@@ -883,9 +912,10 @@ impl<T, I> BatchHandle<T, I> {
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         store
-            .get::<T, I>(self.brush)
+            .get::<T, I, C>(self.brush)
             .into_iter()
             .flat_map(|list| list.iter())
     }
@@ -897,9 +927,10 @@ impl<T, I> BatchHandle<T, I> {
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         store
-            .get_mut::<T, I>(self.brush)
+            .get_mut::<T, I, C>(self.brush)
             .into_iter()
             .flat_map(|list| list.iter_mut())
     }
@@ -908,6 +939,7 @@ impl<T, I> BatchHandle<T, I> {
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
         self.iter(store).next().is_none()
     }
@@ -916,8 +948,27 @@ impl<T, I> BatchHandle<T, I> {
     where
         T: 'static + Send,
         I: 'static + Send,
+        C: 'static + Send,
     {
-        store.get::<T, I>(self.brush).map_or(0, |list| list.batch_count())
+        store.get::<T, I, C>(self.brush).map_or(0, |list| list.batch_count())
+    }
+
+    pub fn pass_data<'a>(&self, store: &'a BatchStore) -> Option<&'a C>
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+        C: 'static + Send,
+    {
+        store.get::<T, I, C>(self.brush).map(|list| list.pass_data())
+    }
+
+    pub fn pass_data_mut<'a>(&self, store: &'a mut BatchStore) -> Option<&'a mut C>
+    where
+        T: 'static + Send,
+        I: 'static + Send,
+        C: 'static + Send,
+    {
+        store.get_mut::<T, I, C>(self.brush).map(|list| list.pass_data_mut())
     }
 
     /// # Safety
@@ -933,12 +984,13 @@ impl<T, I> BatchHandle<T, I> {
         D: crate::worker::WorkerData,
         I: Send + Sync + 'static,
         T: Send + 'static,
+        C: 'static + Send,
         Op: Fn(&mut crate::worker::Context<D>, BatchId, &[T], &RenderPassConfig, &mut I) + Send + Sync,
     {
         let batches = &pass.batches;
         let list = pass
             .batch_store
-            .get_mut::<T, I>(self.brush)
+            .get_mut::<T, I, C>(self.brush)
             .expect("batch list is missing from the pass");
 
         unsafe { list.par_iter_mut(ctx, batches, self.brush, op) }
@@ -1107,12 +1159,12 @@ fn batch_stores_are_isolated_per_pass() {
 
     items.push(1);
     items.push(2);
-    a.get_or_create::<u32, u32>(0)
+    a.get_or_create::<u32, u32, ()>(0)
         .batches
         .push((items, RenderPassConfig::default(), 3));
 
-    assert_eq!(a.get::<u32, u32>(0).unwrap().get(0).0, &[1, 2]);
-    assert!(b.get::<u32, u32>(0).is_none());
+    assert_eq!(a.get::<u32, u32, ()>(0).unwrap().get(0).0, &[1, 2]);
+    assert!(b.get::<u32, u32, ()>(0).is_none());
     assert!(b.is_empty());
 }
 

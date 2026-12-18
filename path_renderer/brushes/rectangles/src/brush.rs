@@ -30,10 +30,14 @@ pub struct Batch {
     pipeline_idx: Option<RenderPipelineIndex>,
 }
 
-pub struct RectangleBrush {
-    batches: BatchHandle<Instance, Batch>,
-    pipelines: crate::resources::Geometries,
+#[derive(Default)]
+struct PassData {
     instances: Option<StreamId>,
+}
+
+pub struct RectangleBrush {
+    batches: BatchHandle<Instance, Batch, PassData>,
+    pipelines: crate::resources::Geometries,
 }
 
 impl RectangleBrush {
@@ -44,13 +48,10 @@ impl RectangleBrush {
         RectangleBrush {
             batches: BatchHandle::new(brush_id),
             pipelines,
-            instances: None,
         }
     }
 
-    pub fn begin_frame(&mut self) {
-        self.instances = None;
-    }
+    pub fn begin_frame(&mut self) {}
 
     pub fn supports_surface(&self, _surface: RenderPassConfig) -> bool {
         true
@@ -196,35 +197,41 @@ impl core::Brush for RectangleBrush {
     fn name(&self) -> &'static str { "rectangles" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
-        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
-            return;
-        }
-
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
-        let stream = worker_data.instances.next_stream_id();
-        let mut instances = worker_data.instances.write(stream, 0);
-        self.instances = Some(stream);
+        let instance_streams = &mut worker_data.instances;
 
         for pass in passes {
-            for (items, surface, batch) in self.batches.iter_mut(pass.batch_store_mut()) {
-            if batch.opaque && surface.depth {
-                items.reverse();
+            let store = pass.batch_store_mut();
+            if self.batches.is_empty(store) {
+                continue;
             }
-            const SIZE: u32 = std::mem::size_of::<Instance>() as u32;
-            let start = instances.pushed_bytes() / SIZE;
-            instances.push_slice(items);
-            let end = instances.pushed_bytes() / SIZE;
-            batch.instances = start..end;
 
-            let pipeline = self.pipelines.get(batch.opaque, batch.edge_aa);
-            let idx = shaders.prepare(RenderPipelineKey::new(
-                pipeline,
-                batch.pattern.shader,
-                batch.pattern.blend_mode.with_alpha(!batch.opaque),
-                surface.draw_config(true, None),
-            ));
-            batch.pipeline_idx = Some(idx);
+            let stream = instance_streams.next_stream_id();
+            let mut instances = instance_streams.write(stream, 0);
+            self.batches
+                .pass_data_mut(store)
+                .expect("rectangles: batch list is missing from the pass")
+                .instances = Some(stream);
+
+            for (items, surface, batch) in self.batches.iter_mut(store) {
+                if batch.opaque && surface.depth {
+                    items.reverse();
+                }
+                const SIZE: u32 = std::mem::size_of::<Instance>() as u32;
+                let start = instances.pushed_bytes() / SIZE;
+                instances.push_slice(items);
+                let end = instances.pushed_bytes() / SIZE;
+                batch.instances = start..end;
+
+                let pipeline = self.pipelines.get(batch.opaque, batch.edge_aa);
+                let idx = shaders.prepare(RenderPipelineKey::new(
+                    pipeline,
+                    batch.pattern.shader,
+                    batch.pattern.blend_mode.with_alpha(!batch.opaque),
+                    surface.draw_config(true, None),
+                ));
+                batch.pipeline_idx = Some(idx);
             }
         }
     }
@@ -237,7 +244,12 @@ impl core::Brush for RectangleBrush {
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
         let common_resources = &ctx.resources.common;
-        let Some(instance_buffer) = common_resources.instances.resolve_buffer_slice(self.instances)
+        let store = ctx.batch_store.expect("rectangles: missing batch store");
+        let instances = self
+            .batches
+            .pass_data(store)
+            .and_then(|data| data.instances);
+        let Some(instance_buffer) = common_resources.instances.resolve_buffer_slice(instances)
             else { return; };
 
         let mut helper = DrawHelper::new();
@@ -248,7 +260,6 @@ impl core::Brush for RectangleBrush {
 
         render_pass.set_vertex_buffer(0, instance_buffer);
 
-        let store = ctx.batch_store.expect("rectangles: missing batch store");
         for batch_id in commands {
             let (_, _, batch) = self.batches.get(store, batch_id.index);
             let pipeline = ctx
