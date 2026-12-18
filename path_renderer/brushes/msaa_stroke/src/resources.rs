@@ -84,6 +84,7 @@ struct PathData {
     z_index: u32,
     render_task: u32,
     pad2: u32,
+    pad3: vec4f,
 };
 
 fn geometry_vertex(

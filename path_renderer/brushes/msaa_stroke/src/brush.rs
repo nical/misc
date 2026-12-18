@@ -1,13 +1,13 @@
 use core::{
     BindingsId, Point, PrepareContext, UploadContext, bytemuck, gpu::{
-        GpuStreamWriter, StreamId, UploadStats, storage_buffer::{StorageBuffer, StorageKind}
+        GpuBufferDescriptor, GpuBufferResources, GpuBufferWriter, GpuStreamWriter, StreamId, UploadStats,
     }, pattern::BuiltPattern, render_pass::{BuiltRenderPass, RenderCommandId}, render_task::RenderTaskAdress, shape::FilledPath, transform::Transform, units::LocalRect, wgpu
 };
 use core::transform::{TransformId, Transforms};
 use core::allocator::frame::{FrameAllocator, FrameVec};
 use core::batching::{BatchFlags, BatchHandle};
 use core::render_pass::{RenderPassContext, BrushId, RenderPassConfig, ZIndex};
-use core::shading::{Shaders, GeometryId, BindGroupLayoutId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
+use core::shading::{GeometryId, BindGroupLayoutId, BlendMode, RenderPipelineIndex, RenderPipelineKey};
 use core::utils::{DrawHelper, usize_range};
 
 use core::lyon::{
@@ -62,6 +62,9 @@ pub struct PathData {
     pub z_index: u32,
     pub render_task: u32,
     pub pad2: u32,
+    // Padding so that the size is a power of two (64 bytes), which lets the
+    // GpuBuffer offset in items be used directly as an index in the shader.
+    pub pad3: [f32; 4],
 }
 
 #[repr(C)]
@@ -95,14 +98,14 @@ struct PassData {
 
 pub struct MsaaStrokeBrush {
     brush_id: BrushId,
-    path_data: FrameVec<PathData>,
     pub tolerance: f32,
 
     batches: BatchHandle<Stroke, BatchInfo, PassData>,
     draws: FrameVec<Draw>,
     geometry: GeometryId,
 
-    paths: StorageBuffer,
+    paths: GpuBufferResources,
+    paths_epoch: u32,
     geom_bind_group: Option<wgpu::BindGroup>,
     geom_bind_group_layout: BindGroupLayoutId,
 }
@@ -114,16 +117,27 @@ impl MsaaStrokeBrush {
         geometry: GeometryId,
         geom_bind_group_layout: BindGroupLayoutId,
     ) -> Self {
+        const MIN_SIZE: u32 = 1024 * 64;
+        let paths_desc = GpuBufferDescriptor::Buffers {
+            usages: wgpu::BufferUsages::STORAGE,
+            default_alignment: std::mem::size_of::<PathData>() as u32,
+            min_size: MIN_SIZE,
+            label: Some("msaa-stroke::paths"),
+        };
+        let mut paths = GpuBufferResources::new(&paths_desc);
+        paths.allocate(MIN_SIZE, device);
+        let paths_epoch = paths.epoch();
+
         MsaaStrokeBrush {
             brush_id,
-            path_data: FrameVec::new_in(FrameAllocator::fallback()),
             tolerance: 0.25,
 
             draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(brush_id),
             geometry,
 
-            paths: StorageBuffer::new::<PathData>(device, "stroke path data", 4096 * 16, StorageKind::Buffer),
+            paths,
+            paths_epoch,
             geom_bind_group: None,
             geom_bind_group_layout,
         }
@@ -135,8 +149,6 @@ impl MsaaStrokeBrush {
 
     pub fn begin_frame(&mut self) {
         self.draws.clear();
-        self.path_data.clear();
-        self.paths.begin_frame();
     }
 
     pub fn stroke_path<P: Into<FilledPath>>(
@@ -196,13 +208,14 @@ impl MsaaStrokeBrush {
             return;
         }
 
-        self.path_data = FrameVec::new_in(ctx.allocator.clone());
         self.draws = FrameVec::new_in(ctx.allocator.clone());
         let transforms = &ctx.transforms;
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
         let instance_stream = worker_data.instances.next_stream_id();
         let mut instances = worker_data.instances.write(instance_stream, 0);
+        let mut path_store = self.paths.begin_frame(ctx.staging_buffers.clone());
+        let mut path_writer = path_store.write_items::<PathData>();
 
         let id = self.brush_id;
 
@@ -245,7 +258,7 @@ impl MsaaStrokeBrush {
                         key = stroke.pattern.shader_and_bindings();
                         max_segments_per_instance = 1;
                     }
-                    self.prepare_stroke(stroke, transforms, &mut max_segments_per_instance, &mut instances);
+                    self.prepare_stroke(stroke, transforms, &mut max_segments_per_instance, &mut instances, &mut path_writer);
                 }
 
                 let end = instances.pushed_items::<CurveInstance>();
@@ -267,16 +280,38 @@ impl MsaaStrokeBrush {
                 info.draws = draws;
             }
         }
+
+        drop(path_writer);
+        path_store.finish(&mut self.paths);
     }
 
-    fn prepare_stroke(&mut self, shape: &Stroke, transforms: &Transforms, max_segments_per_instance: &mut u32, instances: &mut GpuStreamWriter) {
+    fn prepare_stroke(
+        &mut self,
+        shape: &Stroke,
+        transforms: &Transforms,
+        max_segments_per_instance: &mut u32,
+        instances: &mut GpuStreamWriter,
+        paths: &mut GpuBufferWriter,
+    ) {
         let transform = transforms.get(shape.transform).matrix();
         let z_index = shape.z_index;
         let pattern = shape.pattern.data;
 
         let &Shape::Path(.., width) = &shape.shape;
 
-        let path_idx = self.path_data.len() as u32;
+        let path_idx = paths
+            .push(PathData {
+                transform: transform.to_array(),
+                width,
+                pad0: 0.0,
+                pattern,
+                z_index,
+                render_task: shape.render_task.to_u32(),
+                pad2: 0,
+                pad3: [0.0; 4],
+            })
+            .to_u32();
+
         match &shape.shape {
             Shape::Path(shape, ..) => {
                 let scale = f32::max(transform.m11, transform.m22);
@@ -284,48 +319,28 @@ impl MsaaStrokeBrush {
                 write_curves(shape.path.as_slice(), path_idx, tolerance, instances, max_segments_per_instance);
             }
         }
-
-        self.path_data.push(PathData {
-            transform: transform.to_array(),
-            width,
-            pad0: 0.0,
-            pattern,
-            z_index,
-            render_task: shape.render_task.to_u32(),
-            pad2: 0,
-        });
     }
 
-    pub fn upload(
-        &mut self,
-        shaders: &Shaders,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> UploadStats {
-        let mut stats = UploadStats::default();
+    pub fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
+        if !self.paths.needs_upload() {
+            return UploadStats::default();
+        }
 
-        if !self.path_data.is_empty() {
-            self.paths.bump_allocator().push(self.path_data.len());
-            // TODO: this should be a
-            if self.paths.ensure_allocated(device) {
-                self.geom_bind_group = None;
-            }
+        let staging_buffers = ctx.resources.common.staging_buffers.lock().unwrap();
+        let stats = self
+            .paths
+            .upload(&staging_buffers, ctx.wgpu.device, ctx.wgpu.encoder);
 
-            self.geom_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        if self.paths_epoch != self.paths.epoch() || self.geom_bind_group.is_none() {
+            self.geom_bind_group = Some(ctx.wgpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("msaa stroker geom"),
-                layout: &shaders.get_bind_group_layout(self.geom_bind_group_layout).handle,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.paths.binding_resource(),
-                    },
-                ]
+                layout: &ctx
+                    .shaders
+                    .get_bind_group_layout(self.geom_bind_group_layout)
+                    .handle,
+                entries: &[self.paths.as_bind_group_entry(0).unwrap()],
             }));
-
-            let bytes = bytemuck::cast_slice(&self.path_data);
-            self.paths.upload_bytes(0, bytes, queue);
-            stats.bytes += bytes.len() as u64;
-            stats.copy_ops += 1;
+            self.paths_epoch = self.paths.epoch();
         }
 
         stats
@@ -340,12 +355,11 @@ impl core::Brush for MsaaStrokeBrush {
     }
 
     fn upload(&mut self, ctx: &mut UploadContext) -> UploadStats {
-        self.upload(ctx.shaders, ctx.wgpu.device, ctx.wgpu.queue)
+        self.upload(ctx)
     }
 
     fn end_frame(&mut self) {
         let allocator = FrameAllocator::fallback();
-        self.path_data = FrameVec::new_in(allocator.clone());
         self.draws = FrameVec::new_in(allocator);
     }
 
