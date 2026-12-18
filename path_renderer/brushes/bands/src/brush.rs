@@ -225,12 +225,16 @@ impl BandsBuilder {
     }
 }
 
+#[derive(Default)]
+struct PassData {
+    instances: Option<StreamId>,
+}
+
 pub struct BandsBrush {
     #[allow(unused)]
     brush_id: BrushId,
     geometry: GeometryId,
-    batches: BatchHandle<Fill, BatchInfo>,
-    instances: Option<StreamId>,
+    batches: BatchHandle<Fill, BatchInfo, PassData>,
 
     builder: BandsBuilder,
 
@@ -259,7 +263,6 @@ impl BandsBrush {
             brush_id,
             geometry,
             batches: BatchHandle::new(brush_id),
-            instances: None,
             builder: BandsBuilder::new(),
             curve_store,
             index_store,
@@ -273,7 +276,6 @@ impl BandsBrush {
     }
 
     pub fn begin_frame(&mut self) {
-        self.instances = None;
         self.curve_transfer_ops.clear();
         self.index_transfer_ops.clear();
         self.builder.begin_frame();
@@ -436,7 +438,6 @@ impl core::Brush for BandsBrush {
         let shaders = &mut worker_data.pipelines;
         let stream = worker_data.instances.next_stream_id();
         let mut instances = worker_data.instances.write(stream, 0);
-        self.instances = Some(stream);
 
         let mut curve_store = self.curve_store.begin_frame(ctx.staging_buffers.clone());
         let mut curve_writer = curve_store.write_items::<[f32; 4]>();
@@ -445,7 +446,11 @@ impl core::Brush for BandsBrush {
 
         let mut task_rect = None;
         for pass in passes {
-            for (fills, surface, batch) in self.batches.iter_mut(pass.batch_store_mut()) {
+            let store = pass.batch_store_mut();
+            if let Some(data) = self.batches.pass_data_mut(store) {
+                data.instances = Some(stream);
+            }
+            for (fills, surface, batch) in self.batches.iter_mut(store) {
                 let start = instances.pushed_items::<Instance>();
 
                 for fill in fills.iter() {
@@ -505,7 +510,12 @@ impl core::Brush for BandsBrush {
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
         let common = &ctx.resources.common;
-        let Some(instance_buffer) = common.instances.resolve_buffer_slice(self.instances) else {
+        let store = ctx.batch_store.expect("bands: missing batch store");
+        let instances = self
+            .batches
+            .pass_data(store)
+            .and_then(|data| data.instances);
+        let Some(instance_buffer) = common.instances.resolve_buffer_slice(instances) else {
             return;
         };
 
@@ -515,7 +525,6 @@ impl core::Brush for BandsBrush {
         render_pass.set_vertex_buffer(0, instance_buffer);
         render_pass.set_bind_group(1, &self.bind_group, &[]);
 
-        let store = ctx.batch_store.expect("bands: missing batch store");
         for batch_id in commands {
             let (_, _, batch) = self.batches.get(store, batch_id.index);
             let pipeline = ctx.render_pipelines.get(batch.pipeline_idx.unwrap()).unwrap();

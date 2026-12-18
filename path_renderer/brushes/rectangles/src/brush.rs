@@ -197,23 +197,20 @@ impl core::Brush for RectangleBrush {
     fn name(&self) -> &'static str { "rectangles" }
 
     fn prepare(&mut self, ctx: &mut PrepareContext, passes: &mut [BuiltRenderPass]) {
+        if passes.iter().all(|pass| self.batches.is_empty(pass.batch_store())) {
+            return;
+        }
+
         let worker_data = &mut ctx.workers.data();
         let shaders = &mut worker_data.pipelines;
-        let instance_streams = &mut worker_data.instances;
+        let stream = worker_data.instances.next_stream_id();
+        let mut instances = worker_data.instances.write(stream, 0);
 
         for pass in passes {
             let store = pass.batch_store_mut();
-            if self.batches.is_empty(store) {
-                continue;
+            if let Some(data) = self.batches.pass_data_mut(store) {
+                data.instances = Some(stream);
             }
-
-            let stream = instance_streams.next_stream_id();
-            let mut instances = instance_streams.write(stream, 0);
-            self.batches
-                .pass_data_mut(store)
-                .expect("rectangles: batch list is missing from the pass")
-                .instances = Some(stream);
-
             for (items, surface, batch) in self.batches.iter_mut(store) {
                 if batch.opaque && surface.depth {
                     items.reverse();

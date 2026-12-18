@@ -359,8 +359,6 @@ impl Tiling {
             tiler: crate::tiler::Tiler::new(),
             batches: BatchHandle::new(brush_id),
             geometry: self.geometry,
-            mask_instances: None,
-            opaque_instances: None,
 
             resources: TileGpuResources {
                 bind_group,

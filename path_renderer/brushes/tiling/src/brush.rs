@@ -63,6 +63,12 @@ pub(crate) struct Fill {
     z_index: ZIndex,
 }
 
+#[derive(Default)]
+pub(crate) struct PassData {
+    pub(crate) mask_instances: Option<StreamId>,
+    pub(crate) opaque_instances: Option<StreamId>,
+}
+
 pub struct TileBrush {
     pub(crate) brush_id: BrushId,
     pub tolerance: f32,
@@ -71,10 +77,8 @@ pub struct TileBrush {
     pub(crate) back_to_front: bool,
     pub(crate) tiler: Tiler,
 
-    pub(crate) batches: BatchHandle<Fill, BatchInfo>,
+    pub(crate) batches: BatchHandle<Fill, BatchInfo, PassData>,
     pub(crate) geometry: GeometryId,
-    pub(crate) mask_instances: Option<StreamId>,
-    pub(crate) opaque_instances: Option<StreamId>,
 
     pub path_transfer_ops: FrameVec<TransferOps>,
     pub edge_transfer_ops: FrameVec<TransferOps>,
@@ -97,8 +101,6 @@ pub struct TileBrush {
 
 impl TileBrush {
     pub fn begin_frame(&mut self) {
-        self.mask_instances = None;
-        self.opaque_instances = None;
         self.path_transfer_ops.clear();
         self.edge_transfer_ops.clear();
         if let Some(compute) = &mut self.compute {
@@ -487,15 +489,22 @@ impl TileBrush {
                 }
             }
 
-            if tiles.mask_tiles.len() > 0 {
+            let masked_stream = if tiles.mask_tiles.len() > 0 {
                 let masked_stream = instances.next_stream_id();
                 let mut mask_tile_writer = instances.write(masked_stream, 0);
                 mask_tile_writer.push_slice(&tiles.mask_tiles);
-                self.mask_instances = Some(masked_stream);
-            }
+                Some(masked_stream)
+            } else {
+                None
+            };
 
-            if tiles.opaque_tiles.pushed_bytes() > 0 {
-                self.opaque_instances = Some(opaque_stream);
+            if let Some(pass_data) = self.batches.pass_data_mut(batch_store) {
+                pass_data.mask_instances = masked_stream;
+                pass_data.opaque_instances = if tiles.opaque_tiles.pushed_bytes() > 0 {
+                    Some(opaque_stream)
+                } else {
+                    None
+                };
             }
         }
 
@@ -892,11 +901,16 @@ impl core::Brush for TileBrush {
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
         let common_resources = &ctx.resources.common;
+        let store = ctx.batch_store.expect("tiling: missing batch store");
+        let (opaque_stream, mask_stream) = self.batches
+            .pass_data(store)
+            .map(|data| (data.opaque_instances, data.mask_instances))
+            .unwrap_or((None, None));
 
         // TODO: previous version was grouping the mask and opaque instances
         // in a single instance range which avoided the need to re-bind.
-        let opaque_buffer = common_resources.instances.resolve_buffer_slice(self.opaque_instances);
-        let mask_buffer = common_resources.instances.resolve_buffer_slice(self.mask_instances);
+        let opaque_buffer = common_resources.instances.resolve_buffer_slice(opaque_stream);
+        let mask_buffer = common_resources.instances.resolve_buffer_slice(mask_stream);
 
         render_pass.set_index_buffer(
             common_resources.quad_ibo.slice(..),
@@ -915,7 +929,6 @@ impl core::Brush for TileBrush {
 
         let mut helper = DrawHelper::new();
 
-        let store = ctx.batch_store.expect("tiling: missing batch store");
         for cmd in commands {
             let (_, _, batch) = self.batches.get(store, cmd.index);
             helper.resolve_and_bind(2, batch.pattern.bindings, ctx.bindings, render_pass);

@@ -88,14 +88,18 @@ struct Draw {
     pipeline_idx: RenderPipelineIndex,
 }
 
+#[derive(Default)]
+struct PassData {
+    instances: Option<StreamId>,
+}
+
 pub struct MsaaStrokeBrush {
     brush_id: BrushId,
     path_data: FrameVec<PathData>,
     pub tolerance: f32,
 
-    batches: BatchHandle<Stroke, BatchInfo>,
+    batches: BatchHandle<Stroke, BatchInfo, PassData>,
     draws: FrameVec<Draw>,
-    instances: Option<StreamId>,
     geometry: GeometryId,
 
     paths: StorageBuffer,
@@ -117,7 +121,6 @@ impl MsaaStrokeBrush {
 
             draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(brush_id),
-            instances: None,
             geometry,
 
             paths: StorageBuffer::new::<PathData>(device, "stroke path data", 4096 * 16, StorageKind::Buffer),
@@ -133,7 +136,6 @@ impl MsaaStrokeBrush {
     pub fn begin_frame(&mut self) {
         self.draws.clear();
         self.path_data.clear();
-        self.instances = None;
         self.paths.begin_frame();
     }
 
@@ -201,12 +203,14 @@ impl MsaaStrokeBrush {
         let shaders = &mut worker_data.pipelines;
         let instance_stream = worker_data.instances.next_stream_id();
         let mut instances = worker_data.instances.write(instance_stream, 0);
-        self.instances = Some(instance_stream);
 
         let id = self.brush_id;
 
         for pass in passes {
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            if let Some(data) = self.batches.pass_data_mut(batch_store) {
+                data.instances = Some(instance_stream);
+            }
             for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
@@ -352,21 +356,24 @@ impl core::Brush for MsaaStrokeBrush {
         ctx: core::RenderContext<'resources, 'tmp>,
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
-        if self.instances.is_none() {
+        let store = ctx.batch_store.expect("msaa-stroke: missing batch store");
+        let Some(instance_stream) = self
+            .batches
+            .pass_data(store)
+            .and_then(|data| data.instances) else {
             return;
-        }
+        };
         render_pass.set_bind_group(
             1,
             self.geom_bind_group.as_ref().unwrap(),
             &[],
         );
 
-        let (instance_buf, instance_range) = ctx.resources.common.instances.resolve(self.instances.unwrap()).unwrap();
+        let (instance_buf, instance_range) = ctx.resources.common.instances.resolve(instance_stream).unwrap();
         let instance_buf = instance_buf.slice(instance_range.start as u64 .. instance_range.end as u64);
         render_pass.set_vertex_buffer(0, instance_buf);
 
         let mut helper = DrawHelper::new();
-        let store = ctx.batch_store.expect("msaa-stroke: missing batch store");
         for batch_id in commands {
             let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             for draw in &self.draws[usize_range(batch_info.draws.clone())] {

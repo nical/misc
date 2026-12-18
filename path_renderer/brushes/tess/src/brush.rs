@@ -151,13 +151,17 @@ struct Draw {
     pipeline_idx: RenderPipelineIndex,
 }
 
+#[derive(Default)]
+struct PassData {
+    indices: Option<StreamId>,
+}
+
 pub struct MeshBrush {
     brush_id: BrushId,
     tessellator: FillTessellator,
     pub tolerance: f32,
 
-    batches: BatchHandle<Fill, BatchInfo>,
-    indices: Option<StreamId>,
+    batches: BatchHandle<Fill, BatchInfo, PassData>,
     geometry: GeometryId,
 }
 
@@ -172,7 +176,6 @@ impl MeshBrush {
             tolerance: 0.25,
 
             batches: BatchHandle::new(brush_id),
-            indices: None,
             geometry,
         }
     }
@@ -181,9 +184,7 @@ impl MeshBrush {
         true
     }
 
-    pub fn begin_frame(&mut self) {
-        self.indices = None;
-    }
+    pub fn begin_frame(&mut self) {}
 
     pub fn fill_path<P: Into<FilledPath>>(
         &self,
@@ -270,12 +271,14 @@ impl MeshBrush {
 
         let idx_stream = indices.next_stream_id();
         let mut indices = indices.write(idx_stream, 0);
-        self.indices = Some(idx_stream);
 
         let id = self.brush_id;
 
         for pass in passes {
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            if let Some(data) = self.batches.pass_data_mut(batch_store) {
+                data.indices = Some(idx_stream);
+            }
             for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, info) = self.batches.get_mut(batch_store, batch_id.index);
 
@@ -429,11 +432,16 @@ impl core::Brush for MeshBrush {
         ctx: core::RenderContext<'resources, 'tmp>,
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
+        let store = ctx.batch_store.expect("tess: missing batch store");
+        let indices = self
+            .batches
+            .pass_data(store)
+            .and_then(|data| data.indices);
         let Some(idx_buffer) = ctx
             .resources
             .common
             .indices
-            .resolve_buffer_slice(self.indices) else { return; };
+            .resolve_buffer_slice(indices) else { return; };
 
         render_pass.set_index_buffer(idx_buffer, wgpu::IndexFormat::Uint32);
         render_pass.set_vertex_buffer(
@@ -443,7 +451,6 @@ impl core::Brush for MeshBrush {
 
         let mut helper = DrawHelper::new();
 
-        let store = ctx.batch_store.expect("tess: missing batch store");
         for batch_id in commands {
             let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             if let Some(draw) = &batch_info.draw {

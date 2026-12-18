@@ -147,14 +147,18 @@ impl std::ops::AddAssign<Self> for Stats {
     }
 }
 
+#[derive(Default)]
+struct PassData {
+    stencil_indices: Option<StreamId>,
+    cover_indices: Option<StreamId>,
+}
+
 pub struct StencilAndCoverBrush {
     brush_id: BrushId,
     stencil_vertices: Option<StreamId>,
-    stencil_indices: Option<StreamId>,
-    cover_indices: Option<StreamId>,
     draws: FrameVec<Draw>,
     parallel_draws: FrameVec<FrameVec<Draw>>,
-    batches: BatchHandle<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo, PassData>,
     cover_geometry: GeometryId,
     pub stats: Stats,
     pub tolerance: f32,
@@ -174,8 +178,6 @@ impl StencilAndCoverBrush {
         StencilAndCoverBrush {
             brush_id,
             stencil_vertices: None,
-            stencil_indices: None,
-            cover_indices: None,
             draws: FrameVec::new_in(FrameAllocator::fallback()),
             parallel_draws: FrameVec::new_in(FrameAllocator::fallback()),
             batches: BatchHandle::new(brush_id),
@@ -199,8 +201,6 @@ impl StencilAndCoverBrush {
     pub fn begin_frame(&mut self) {
         self.draws.clear();
         self.stencil_vertices = None;
-        self.stencil_indices = None;
-        self.cover_indices = None;
         self.stats = Default::default();
     }
 
@@ -299,12 +299,13 @@ impl StencilAndCoverBrush {
             indices: indices.write(cover_idx_stream, 0),
         };
 
-        self.stencil_indices = Some(stencil_idx_stream);
-        self.cover_indices = Some(cover_idx_stream);
-
         for pass in passes {
             let id = self.brush_id;
             let (batch_ids, batch_store) = pass.batches_and_store_mut();
+            if let Some(data) = self.batches.pass_data_mut(batch_store) {
+                data.stencil_indices = Some(stencil_idx_stream);
+                data.cover_indices = Some(cover_idx_stream);
+            }
             for batch_id in batch_ids.iter().filter(|batch| batch.brush == id) {
                 let (commands, surface, batch_info) = self.batches.get_mut(batch_store, batch_id.index);
 
@@ -777,8 +778,13 @@ impl core::Brush for StencilAndCoverBrush {
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
 
-        let stencil_idx_buffer = ctx.resources.common.indices.resolve_buffer_slice(self.stencil_indices);
-        let cover_idx_buffer = ctx.resources.common.indices.resolve_buffer_slice(self.cover_indices);
+        let store = ctx.batch_store.expect("stencil: missing batch store");
+        let (stencil_stream, cover_stream) = self.batches
+            .pass_data(store)
+            .map(|data| (data.stencil_indices, data.cover_indices))
+            .unwrap_or((None, None));
+        let stencil_idx_buffer = ctx.resources.common.indices.resolve_buffer_slice(stencil_stream);
+        let cover_idx_buffer = ctx.resources.common.indices.resolve_buffer_slice(cover_stream);
 
         let mut helper = DrawHelper::new();
 
@@ -789,7 +795,6 @@ impl core::Brush for StencilAndCoverBrush {
             ctx.resources.common.vertices.as_buffer().unwrap().slice(..)
         );
 
-        let store = ctx.batch_store.expect("stencil: missing batch store");
         for batch_id in commands {
             let (_, _, batch) = self.batches.get(store, batch_id.index);
 

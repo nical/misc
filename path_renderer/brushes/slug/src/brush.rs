@@ -59,19 +59,23 @@ struct GpuResources {
     bind_group: wgpu::BindGroup,
 }
 
+#[derive(Default)]
+struct PassData {
+    instances: Option<StreamId>,
+}
+
 pub struct SlugBrush {
     brush_id: BrushId,
     geometry: GeometryId,
     bind_group_layout: BindGroupLayoutId,
 
-    batches: BatchHandle<Fill, BatchInfo>,
+    batches: BatchHandle<Fill, BatchInfo, PassData>,
 
     // CPU-side data rebuilt each frame.
     builder: ShapeBuilder,
     instances: FrameVec<ShapeInstance>,
 
     resources: Option<GpuResources>,
-    instances_stream: Option<StreamId>,
     resources_dirty: bool,
 }
 
@@ -89,7 +93,6 @@ impl SlugBrush {
             builder: ShapeBuilder::new(),
             instances: FrameVec::new_in(FrameAllocator::fallback()),
             resources: None,
-            instances_stream: None,
             resources_dirty: false,
         }
     }
@@ -97,7 +100,6 @@ impl SlugBrush {
     pub fn begin_frame(&mut self) {
         self.builder.clear();
         self.instances.clear();
-        self.instances_stream = None;
         self.resources_dirty = false;
     }
 
@@ -153,10 +155,13 @@ impl core::Brush for SlugBrush {
         let mut f32_buffer = worker_data.f32_buffer.write();
         let stream = worker_data.instances.next_stream_id();
         let mut gpu_instances = worker_data.instances.write(stream, 0);
-        self.instances_stream = Some(stream);
 
         for pass in passes {
-            for (items, surface, batch_info) in self.batches.iter_mut(pass.batch_store_mut()) {
+            let store = pass.batch_store_mut();
+            if let Some(data) = self.batches.pass_data_mut(store) {
+                data.instances = Some(stream);
+            }
+            for (items, surface, batch_info) in self.batches.iter_mut(store) {
             let start = gpu_instances.pushed_bytes()
                 / std::mem::size_of::<ShapeInstance>() as u32;
 
@@ -238,7 +243,12 @@ impl core::Brush for SlugBrush {
         render_pass: &mut wgpu::RenderPass<'pass>,
     ) {
         let common = &ctx.resources.common;
-        let Some(instance_buffer) = common.instances.resolve_buffer_slice(self.instances_stream)
+        let store = ctx.batch_store.expect("slug: missing batch store");
+        let instances = self
+            .batches
+            .pass_data(store)
+            .and_then(|data| data.instances);
+        let Some(instance_buffer) = common.instances.resolve_buffer_slice(instances)
             else { return; };
         let Some(resources) = &self.resources else { return; };
 
@@ -251,7 +261,6 @@ impl core::Brush for SlugBrush {
 
         render_pass.set_bind_group(1, &resources.bind_group, &[]);
 
-        let store = ctx.batch_store.expect("slug: missing batch store");
         for batch_id in commands {
             let (_, _, batch_info) = self.batches.get(store, batch_id.index);
             if batch_info.instances.is_empty() {
