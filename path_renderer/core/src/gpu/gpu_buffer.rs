@@ -1,3 +1,37 @@
+//! A per-frame GPU buffer where each item can be addressed individually.
+//!
+//! Use `GpuBuffer` when the consumer needs to know where an item landed, for
+//! example pattern parameters, render task data, transforms, or vertex data
+//! indexed from a shader. Each push returns a [`GpuBufferAddress`] that can be
+//! stored and passed to the GPU; the data is then read at that address. The
+//! address is valid for the current frame only.
+//!
+//! Use [`crate::gpu::GpuStreams`] instead when items are consumed as a whole
+//! (index and instance buffers) and individual addresses are not needed.
+//!
+//! # Usage
+//!
+//! Create a `GpuBufferResources` with a `GpuBufferDescriptor` (a dense 2D
+//! texture or a storage/uniform buffer), then once per frame:
+//!
+//! 1. Call `begin_frame` to get a `GpuBuffer`. It can be cloned and shared
+//!    between workers.
+//! 2. Each worker gets a `GpuBufferWriter` with `write` or `write_items`, and
+//!    pushes data with `push`, `push_slice` or `push_bytes`, getting back a
+//!    `GpuBufferAddress` per push.
+//! 3. Call `GpuBuffer::finish` on each writer to hand its transfer ops to the
+//!    resource, then `GpuBufferResources::upload` to record the copies.
+//!
+//! Consecutive pushes from the same writer are usually contiguous in the
+//! destination, but this is not guaranteed in general.
+//!
+//! # Internals
+//!
+//! Each writer owns chunks of a CPU-mapped staging buffer. Pushes memcpy into
+//! the current chunk and bump a shared atomic allocation cursor that hands out
+//! offsets in the destination resource.
+//!
+
 use std::fmt;
 use std::cell::RefCell;
 use std::num::NonZeroU64;

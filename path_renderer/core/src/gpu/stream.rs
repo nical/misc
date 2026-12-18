@@ -1,3 +1,47 @@
+//! A per-frame GPU buffer where items are grouped into streams whose layout is
+//! only known after all pushes are done.
+//!
+//! Use `GpuStreams` when the data is consumed as a whole and individual
+//! addresses are not needed: index buffers, instance buffers. Each group of
+//! pushes is tagged with a [`StreamId`]. After upload, `resolve` returns the
+//! buffer and byte range containing that stream.
+//!
+//! A useful feature of `GpuStreams` is that a stream can be efficiently written
+//! in parallel chunks that will be stored in a compact and defined order on the
+//! destination buffer.
+//!
+//! Use [`crate::gpu::GpuBuffer`] instead when the consumer needs to know the
+//! address/offset of each individual item.
+//!
+//! # Usage
+//!
+//! Create a `GpuStreamsResources` with a `GpuStreamsDescritptor`, then once per
+//! frame:
+//!
+//! 1. Call `begin_frame` to get a `GpuStreams`. It can be cloned and shared
+//!    between workers.
+//! 2. Allocate IDs with `next_stream_id`, then create a writer per worker with
+//!    `write(stream_id, sort_key)`. New `StreamId`s (and different sort keys)
+//!    start a new stream segment even on the same writer.
+//! 3. Push with `push`, `push_slice` or `push_bytes`.
+//! 4. Call `GpuStreams::finish` on each writer to collect its `StreamOps`, then
+//!    pass them to `GpuStreamsResources::upload`, which packs the streams into
+//!    buffers and records the copies.
+//! 5. Use `resolve` / `resolve_buffer_slice` to bind the result. Streams with
+//!    nothing pushed resolve to `None`.
+//!
+//! # Internals
+//!
+//! Writers push data into staging buffers which will be copied into the destination
+//! buffer. This lets several chunks of a single stream be recorded in parallel in
+//! separate staging buffers, but land into a single continuous block of the
+//! destination buffer. Chunks are ordered in the final destination buffer according
+//! to a provided sort key.
+//! This can be useful to, for example, parallelize generating vertex geometry into a
+//! single buffer while preserving the relative ordering of the content in the buffer
+//! even if the thread scheduling does end up processing the each block in a well
+//! defined order.
+
 use std::{
     cell::RefCell,
     ops::Range,
